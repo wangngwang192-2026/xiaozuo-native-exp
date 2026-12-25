@@ -1,4 +1,4 @@
-// Muse v0.3.4 — 媒体内联预览（图/视频/音频）+大头像+静默连接+任务提示+候选卡
+// Muse v0.3.5 — 修连接发不出/键盘布局/顶部位置/名字误提取/候选卡深挖
 // 打开自动连接、断线自动重连；浏览器/分屏/开关等第三方痕迹全部隐藏。
 // 头像同步：上游叠号同款思路——从官方页面头像元素
 // ([data-hatch-avatar-host] video/img) 提取画面帧，定时+回前台刷新。
@@ -86,12 +86,13 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
         const sleep = ms => new Promise(r => setTimeout(r, ms));
         let name = '';
         const badName = /^(Meta|Hark|Hatch|Home|Chat|Settings|Profile|Account|User|Avatar|Loading|Unknown|New Chat|Log in|Sign up|设置|通用|待登录账号|已登录账号)$/i;
+        const badNamePart = /分享|虚拟形象|更换头像|编辑资料|点击|按钮|查看大图|保存图片|share|button/i;
         const cleanName = (v) => {
           if (typeof v !== 'string') return '';
           let t = v.replace(/\\\\+u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
                    .replace(/\\"/g, '"').replace(/\\s+/g, ' ').trim();
           if (t.length < 1 || t.length > 40) return '';
-          if (badName.test(t) || t.includes('@') || /^https?:\\/\\//i.test(t) || /^\\d+$/.test(t)) return '';
+          if (badName.test(t) || badNamePart.test(t) || t.includes('@') || /^https?:\\/\\//i.test(t) || /^\\d+$/.test(t)) return '';
           return t;
         };
         try {
@@ -277,12 +278,24 @@ final class AvatarStore: ObservableObject {
         .urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("avatar.png")
 
+    /// 名字合理性门：分享按钮文案（「分享这个虚拟形象」等）不是名字，拒绝。
+    static func isPlausibleName(_ n: String) -> Bool {
+        let t = n.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.count > 40 { return false }
+        let bad = ["分享", "虚拟形象", "更换头像", "编辑资料", "点击", "按钮",
+                   "查看大图", "保存图片", "设置", "通用"]
+        return !bad.contains { t.contains($0) }
+    }
+
     init() {
-        UserDefaults.standard.removeObject(forKey: "avatarName")  // 旧版可能存了错名，弃用
+        // 旧缓存可能存了错名（如分享按钮文案），全部弃用换 V3
+        UserDefaults.standard.removeObject(forKey: "avatarName")
+        UserDefaults.standard.removeObject(forKey: "avatarNameV2")
         if let d = try? Data(contentsOf: cacheURL), let img = UIImage(data: d) {
             image = img
         }
-        if let n = UserDefaults.standard.string(forKey: "avatarNameV2"), !n.isEmpty {
+        if let n = UserDefaults.standard.string(forKey: "avatarNameV3"),
+           Self.isPlausibleName(n) {
             name = n
         }
     }
@@ -293,22 +306,22 @@ final class AvatarStore: ObservableObject {
         name = "Muse"
         lastKey = ""
         try? FileManager.default.removeItem(at: cacheURL)
-        UserDefaults.standard.removeObject(forKey: "avatarNameV2")
+        UserDefaults.standard.removeObject(forKey: "avatarNameV3")
     }
 
     /// 协议侧（session/list 等）提取到的名字，与页面探针同一同步周期更新。
     func applyProtocolName(_ n: String) {
         let t = n.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, t.count <= 40, t != name else { return }
+        guard Self.isPlausibleName(t), t != name else { return }
         name = t
-        UserDefaults.standard.set(t, forKey: "avatarNameV2")
+        UserDefaults.standard.set(t, forKey: "avatarNameV3")
     }
 
     func refresh(from web: WebHolder) async {
         guard let probe = await web.probeIdentity() else { return }
-        if !probe.name.isEmpty, probe.name != name {
+        if Self.isPlausibleName(probe.name), probe.name != name {
             name = probe.name
-            UserDefaults.standard.set(probe.name, forKey: "avatarNameV2")
+            UserDefaults.standard.set(probe.name, forKey: "avatarNameV3")
         }
         if probe.isVideo, let u = URL(string: probe.url), videoURL != u {
             videoURL = u
@@ -426,6 +439,9 @@ final class ChatModel: ObservableObject {
     @Published var taskText: String? = nil
     /// 连接提示只在连接中/失败且持续一会儿后才露面（原生风），正常不显示。
     @Published var showConnHint = false
+    /// 最近一次连接/发送错误（脱敏，只含状态码/错误类型），设置页诊断可看。
+    @Published var lastError: String? = nil
+    @Published var connFailureCount = 0
     private var connHintTask: Task<Void, Never>? = nil
     private var connFailures = 0
     @Published var spaces: [MuseSpaceInfo] = []
@@ -437,6 +453,17 @@ final class ChatModel: ObservableObject {
     private var connectTask: Task<Void, Never>? = nil
     private var approvalTask: Task<Void, Never>? = nil
     private var started = false
+
+    /// 诊断串脱敏：抹掉 token/cookie 类参数值，只留状态码与错误类型。
+    static func sanitizeDiag(_ raw: String) -> String {
+        var t = raw
+        for key in ["auth_token", "notary_token", "token", "cookie"] {
+            t = t.replacingOccurrences(
+                of: "(?i)\(key)=[^&\\s,)]+", with: "\(key)=***",
+                options: .regularExpression)
+        }
+        return String(t.prefix(240))
+    }
 
     var statusText: String {
         switch phase {
@@ -578,7 +605,7 @@ final class ChatModel: ObservableObject {
     /// 登录成功后调用：关登录层、自动连接。
     func afterLogin() {
         avatar?.clearCache()  // 换号：清旧名字/头像缓存，重新同步当前账号
-        connFailures = 0
+        connFailures = 0; connFailureCount = 0
         showConnHint = false
         taskText = nil
         phase = .connecting
@@ -590,7 +617,7 @@ final class ChatModel: ObservableObject {
         avatar?.clearCache()
         taskText = nil
         showConnHint = false
-        connFailures = 0
+        connFailures = 0; connFailureCount = 0
         connectTask?.cancel()
         approvalTask?.cancel()
         client?.disconnect()
@@ -620,7 +647,7 @@ final class ChatModel: ObservableObject {
                 try await c.connect()
                 client = c
                 phase = .connected
-                connFailures = 0
+                connFailures = 0; connFailureCount = 0
                 showConnHint = false
                 connHintTask?.cancel()
                 toast = nil
@@ -639,6 +666,7 @@ final class ChatModel: ObservableObject {
                 refreshAvatarNow()
                 return
             } catch let e as MuseProtoError {
+                lastError = Self.sanitizeDiag(e.localizedDescription)
                 if case .needsAuth = e {
                     phase = .loggedOut
                     return
@@ -648,10 +676,11 @@ final class ChatModel: ObservableObject {
                     toast = "这个账号暂时用不了，请换个账号登录"
                     return
                 }
-                connFailures += 1
+                connFailures += 1; connFailureCount = connFailures
                 showConnHint = true
             } catch {
-                connFailures += 1
+                lastError = Self.sanitizeDiag(error.localizedDescription)
+                connFailures += 1; connFailureCount = connFailures
                 showConnHint = true
             }
             isFirst = false
@@ -672,22 +701,16 @@ final class ChatModel: ObservableObject {
     /// WS 真断开：静默重连，不弹窗不刷屏；提示只在头像下小字。
     private func handleDrop() {
         guard phase == .connected || phase == .connecting else { return }
-        connFailures += 1
+        connFailures += 1; connFailureCount = connFailures
         reconnect()
     }
 
-    /// 回前台探活：通着就什么都不做；断了立刻重连，不等退避。
+    /// 回前台：连接标志还在就不动它（ping 无 pong 不等于断开，别自己掐）；
+    /// 已在重连中才立刻再试，不等退避。
     func foregroundCheck() {
         refreshAvatarNow()
-        guard phase == .connected, let client else {
-            if phase == .reconnecting { reconnect() }
-            return
-        }
-        client.pingNow { [weak self] ok in
-            if !ok {
-                Task { @MainActor in self?.handleDrop() }
-            }
-        }
+        if phase == .connected, let client, client.connected { return }
+        if phase == .reconnecting || phase == .connected { reconnect() }
     }
 
     private func startApprovalPolling() {
@@ -831,11 +854,24 @@ final class ChatModel: ObservableObject {
         return file
     }
 
+    /// 发送前确保连接真通：没连上就触发重连并等它连上（最多约 25 秒）。
+    private func ensureConnected() async -> MuseProtocolClient? {
+        if phase == .connected, let client, client.connected { return client }
+        if phase == .loggedOut { return nil }
+        if phase != .connecting && phase != .reconnecting { reconnect() }
+        for _ in 0..<80 {
+            if phase == .connected, let client, client.connected { return client }
+            if phase == .loggedOut { return nil }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return (phase == .connected) ? client : nil
+    }
+
     func send(imageJPEG: Data? = nil) {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!t.isEmpty || imageJPEG != nil), !sending else { return }
-        guard let client, phase == .connected else {
-            toast = "还没连上，稍等一下"
+        if phase == .loggedOut {
+            toast = "还没登录，先登录一下"
             return
         }
         input = ""
@@ -846,29 +882,52 @@ final class ChatModel: ObservableObject {
         let idx = messages.count - 1
         let sid = selectedSessionId
         Task {
-            do {
-                let final = try await client.sendChat(
-                    text: t, sessionId: sid, imageJPEG: imageJPEG,
-                    onDelta: { [weak self] cumulative in
-                        Task { @MainActor in
-                            guard let self, idx < self.messages.count else { return }
-                            self.messages[idx].text = cumulative
-                        }
-                    },
-                    onStatus: { [weak self] code in
-                        Task { @MainActor in self?.handleStatusCode(code) }
-                    })
-                if idx < messages.count { messages[idx].text = final }
-                await refreshSessions()
-            } catch {
-                if idx < messages.count {
+            var gotDelta = false
+            var lastErr: Error? = nil
+            // 最多两轮：首发失败且还没收到任何回复增量时，重连后自动重发一次
+            for attempt in 0..<2 {
+                guard let client = await ensureConnected() else {
+                    lastErr = MuseProtoError.fallback("连接失败，正在重试")
+                    break
+                }
+                do {
+                    let final = try await client.sendChat(
+                        text: t, sessionId: sid, imageJPEG: imageJPEG,
+                        onDelta: { [weak self] cumulative in
+                            Task { @MainActor in
+                                gotDelta = true
+                                guard let self, idx < self.messages.count else { return }
+                                self.messages[idx].text = cumulative
+                            }
+                        },
+                        onStatus: { [weak self] code in
+                            Task { @MainActor in self?.handleStatusCode(code) }
+                        })
+                    if idx < messages.count { messages[idx].text = final }
+                    lastError = nil
+                    await refreshSessions()
+                    lastErr = nil
+                    break
+                } catch {
+                    lastErr = error
+                    lastError = Self.sanitizeDiag(
+                        client.lastDiagnostic ?? error.localizedDescription)
+                    if gotDelta || attempt == 1 { break }
+                    // 连接可能已死：拆掉重连，下一轮 ensureConnected 等新连接
+                    taskText = "正在连接…"
+                    reconnect()
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+            }
+            if let lastErr {
+                _ = lastErr
+                if idx < messages.count, !gotDelta {
                     messages[idx].text = "没发出去"
                     messages[idx].failed = true
                     messages[idx].retryText = t
                     messages[idx].retryImage = imageJPEG
                 }
-                // 只有连接真断了才重连；单轮流式出错不拆整条连接（老重连元凶之一）
-                if !client.connected { handleDrop() }
+                if let client, !client.connected { handleDrop() }
             }
             sending = false
             taskText = nil
@@ -1096,6 +1155,8 @@ struct ChatView: View {
 
                 if tab == .chat {
                     messageList(geo: geo)
+                        .frame(width: geo.size.width,
+                               height: max(0, geo.size.height - kbHeight))
                 } else {
                     tabPage(geo: geo)
                 }
@@ -1129,7 +1190,7 @@ struct ChatView: View {
                             .transition(.opacity)
                         }
                     }
-                    .padding(.top, geo.safeAreaInsets.top + 4)
+                    .padding(.top, geo.safeAreaInsets.top + 2)
                     .zIndex(5)
                 }
 
@@ -1146,7 +1207,7 @@ struct ChatView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.top, geo.safeAreaInsets.top + 10)
+                .padding(.top, geo.safeAreaInsets.top + 6)
                 .zIndex(6)
 
                 // 底部：输入框 + 透明 dock，整体随键盘丝滑上移
@@ -1155,8 +1216,9 @@ struct ChatView: View {
                     if kbHeight < 10 { dockBar }
                 }
                 .frame(maxHeight: .infinity, alignment: .bottom)
-                .padding(.bottom, kbHeight > 10 ? 6 : max(geo.safeAreaInsets.bottom - 6, 4))
-                .offset(y: -kbHeight)
+                .padding(.bottom, kbHeight > 10
+                         ? kbHeight + 6
+                         : max(geo.safeAreaInsets.bottom, 10))
                 .zIndex(7)
 
                 if tab == .chat && !atBottom {
@@ -1177,15 +1239,15 @@ struct ChatView: View {
                             .padding(.trailing, 16)
                         }
                     }
-                    .padding(.bottom, kbHeight + 150)
+                    .padding(.bottom, kbHeight + (kbHeight > 10 ? 92 : 172))
                     .zIndex(8)
                 }
 
                 drawer(geo: geo).zIndex(10)
             }
             .background(Color(.systemBackground))
-            .ignoresSafeArea(.keyboard, edges: .bottom)
         }
+        .ignoresSafeArea(.all)
         .overlay(alignment: .bottom) {
             if let toast = chat.toast {
                 Text(toast)
@@ -1194,6 +1256,10 @@ struct ChatView: View {
                     .background(.ultraThinMaterial, in: Capsule())
                     .padding(.bottom, kbHeight + 150)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillHideNotification)) { _ in
+            withAnimation(.easeOut(duration: 0.25)) { kbHeight = 0 }
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillChangeFrameNotification)) { note in
@@ -1347,7 +1413,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 14) {
-                    Color.clear.frame(height: geo.safeAreaInsets.top + 202)
+                    Color.clear.frame(height: geo.safeAreaInsets.top + 188)
                     ForEach(Array(chat.messages.enumerated()), id: \.element.id) { i, m in
                         if let label = timeLabel(at: i) {
                             Text(label)
@@ -1372,13 +1438,13 @@ struct ChatView: View {
                         })
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, kbHeight + 148)
+                .padding(.bottom, kbHeight > 10 ? 84 : 164)
             }
             .coordinateSpace(name: "chatScroll")
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await chat.loadEarlier() }
             .onPreferenceChange(BottomMarkerKey.self) { y in
-                atBottom = y < geo.size.height + 220
+                atBottom = y < geo.size.height - kbHeight + 220
             }
             .onChange(of: chat.messages.count) { _ in
                 if atBottom {
@@ -1389,7 +1455,9 @@ struct ChatView: View {
                 if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: kbHeight) { _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                // 键盘开合：消息区已缩高，立刻+动画后各滚一次到底
+                proxy.scrollTo("bottom", anchor: .bottom)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                     withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
@@ -1653,6 +1721,25 @@ struct SettingsView: View {
                 } footer: {
                     Text("重置只清除这台手机上的登录状态和缓存，不会删除你的账号和聊天记录。")
                 }
+                Section("诊断") {
+                    HStack {
+                        Text("连接状态")
+                        Spacer()
+                        Text(chat.statusText).foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("连接失败次数")
+                        Spacer()
+                        Text("\(chat.connFailureCount)").foregroundColor(.secondary)
+                    }
+                    if let err = chat.lastError, !err.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("最后错误")
+                            Text(err).font(.caption).foregroundColor(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
                 Section {
                     HStack {
                         Text("版本")
@@ -1792,7 +1879,7 @@ struct MessageRow: View {
 
     private func textSegments(_ raw: String) -> [Segment] {
         var out: [Segment] = []
-        var text = raw
+        var text = MuseProtocolClient.cleanImageMarkers(raw)
         // Markdown 图片 ![alt](url)
         while let m = text.range(of: #"!\[([^\]]*)\]\(([^)\s]+)\)"#,
                                  options: .regularExpression) {

@@ -143,6 +143,12 @@ final class MuseProtocolClient {
     private var pingTimer: DispatchSourceTimer? = nil
     private var disconnectNotified = false
     private(set) var connected = false
+    /// 最近一次连接/发送诊断（只含状态码与错误类型，绝不含凭据值），设置页可看。
+    private(set) var lastDiagnostic: String? = nil
+    /// 已订阅的 session key（nil=未订阅，""=无 session 订阅）。
+    /// 常驻订阅与发送订阅共用 stream 1，重复订阅会把服务端订阅流重置，
+    /// 是 0.3.2 后「连接一直失败、消息发不过去」的嫌疑之一：同 session 只订一次。
+    private var subscribedKey: String? = nil
 
     init(cookieHeader: String, cookieNames: [String] = []) {
         self.cookieHeader = cookieHeader
@@ -220,10 +226,16 @@ final class MuseProtocolClient {
         let authToken: String
         let notaryToken: String?
     }
-    // 凭据缓存 240 秒（与上游一致）：短暂断线重连不用重新租 VM，
+    // 凭据缓存 60 秒：短暂断线重连不用重新租 VM，
     // 少一轮 wake/lease/token，恢复快也不容易把 VM 租约搅乱。
     private static var credsCache: (key: Int, creds: Creds, at: Date)? = nil
     private static let credsLock = NSLock()
+
+    /// 连接失败/断开后作废凭据缓存，下次重连重新租 VM 换新 token，
+    /// 不复用可能已过期的 auth/notary token（0.3.2 缓存 240 秒嫌疑项）。
+    static func invalidateCredsCache() {
+        credsLock.lock(); credsCache = nil; credsLock.unlock()
+    }
 
     private func fetchCreds(forceFresh: Bool = false) async throws -> Creds {
         let key = cookieHeader.hashValue
@@ -232,7 +244,7 @@ final class MuseProtocolClient {
             let cached = Self.credsCache
             Self.credsLock.unlock()
             if let cached, cached.key == key,
-               Date().timeIntervalSince(cached.at) < 240 {
+               Date().timeIntervalSince(cached.at) < 60 {
                 return cached.creds
             }
         }
@@ -360,14 +372,20 @@ final class MuseProtocolClient {
                 try await connectOnce(creds)
                 connected = true
                 disconnectNotified = false
+                subscribedKey = nil
+                lastDiagnostic = nil
                 if let task = ws { receiveLoop(task) }
                 startPing()
                 return
             } catch let e as MuseProtoError {
+                lastDiagnostic = e.localizedDescription
+                Self.invalidateCredsCache()
                 if e.isCVM { throw e }
                 if case .needsAuth = e { throw e }
                 lastError = e
             } catch {
+                lastDiagnostic = error.localizedDescription
+                Self.invalidateCredsCache()
                 lastError = error
             }
         }
@@ -437,26 +455,25 @@ final class MuseProtocolClient {
         }
     }
 
-    /// WS ping 心跳：25 秒一次。没有心跳时 NAT/代理会静默掐掉空闲连接，
-    /// 这是「老重连」最常见的原因；ping 失败立刻判定断开走静默重连。
+    /// WS ping 保活：25 秒一次，只为让 NAT/代理别掐空闲连接。
+    /// 关键：ping 失败/无 pong 绝不判死连接——Noise 网关未必回 pong，
+    /// 0.3.2 把 ping 失败当断开，连接每 25 秒被自己掐一次、消息发不过去。
+    /// 真断开由 receiveLoop 失败判定（0.3.0 能发的基线路径）。
     private func startPing() {
         pingTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 25, repeating: 25)
         timer.setEventHandler { [weak self] in
             guard let self, self.connected, let ws = self.ws else { return }
-            ws.sendPing { [weak self] error in
-                if error != nil { self?.noteDisconnected() }
-            }
+            ws.sendPing { _ in /* 忽略：无 pong 不等于断开 */ }
         }
         timer.resume()
         pingTimer = timer
     }
 
-    /// 回前台时探活：ping 通就什么都不做，不通才重连。
+    /// 回前台探活：只看连接标志，不用 ping 判死（理由同上）。
     func pingNow(_ done: @escaping (Bool) -> Void) {
-        guard connected, let ws else { done(false); return }
-        ws.sendPing { error in done(error == nil) }
+        done(connected)
     }
 
     private func noteDisconnected() {
@@ -464,6 +481,9 @@ final class MuseProtocolClient {
             guard self.connected, !self.disconnectNotified else { return }
             self.disconnectNotified = true
             self.connected = false
+            self.subscribedKey = nil
+            self.lastDiagnostic = "连接已断开（receive 失败）"
+            Self.invalidateCredsCache()
             self.pingTimer?.cancel()
             self.pingTimer = nil
             self.failAllPendingLocked("原生连接已断开")
@@ -476,6 +496,7 @@ final class MuseProtocolClient {
         pingTimer?.cancel()
         pingTimer = nil
         connected = false
+        subscribedKey = nil
         ws?.cancel(with: .goingAway, reason: nil)
         ws = nil
         wsSession?.finishTasksAndInvalidate()
@@ -1039,7 +1060,7 @@ final class MuseProtocolClient {
                 }
             }
             guard let rawText else { continue }
-            var text = Self.applyWidgets(rawText, widgets)
+            var text = Self.cleanImageMarkers(Self.applyWidgets(rawText, widgets))
             text = Self.appendMedia(text, Self.collectMedia([entry]))
             let mid = (entry["message_id"] as? String) ?? (entry["id"] as? String)
                 ?? UUID().uuidString
@@ -1051,6 +1072,24 @@ final class MuseProtocolClient {
             out.append(MuseHistoryMessage(id: mid, mine: role == "user", text: text, date: date))
         }
         return out
+    }
+
+    /// 用户消息里的 [image:image/jpeg workspace/...] 原始标记转 sandbox 链接，
+    /// UI 渲染成图片；没路径的标记直接删掉，不露原始代码。
+    static func cleanImageMarkers(_ text: String) -> String {
+        var out = text
+        while let m = out.range(of: #"\[image:[^\]]*\]"#, options: .regularExpression) {
+            let inner = String(out[m])
+            if let pm = inner.range(of: #"(workspace/[^\]\s]+|sandbox://[^\]\s]+)"#,
+                                    options: .regularExpression) {
+                let path = String(inner[pm])
+                let link = path.hasPrefix("sandbox://") ? path : "sandbox://\(path)"
+                out.replaceSubrange(m, with: "\n\(link)\n")
+            } else {
+                out.replaceSubrange(m, with: "")
+            }
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func activityCode(_ payload: [String: Any]?) -> String {
@@ -1076,6 +1115,9 @@ final class MuseProtocolClient {
     // MARK: 订阅 + 发消息流式
 
     func subscribe(sessionId: String?) async throws {
+        let key = sessionId ?? ""
+        // 同 session 已常驻订阅就不再重复订（重复订阅 stream 1 会重置订阅流）
+        if connected, subscribedKey == key { return }
         var obj: [String: Any] = ["delta_stream": true]
         if let sid = sessionId, !sid.isEmpty { obj["session_id"] = sid }
         let body = try JSONSerialization.data(withJSONObject: obj)
@@ -1099,7 +1141,11 @@ final class MuseProtocolClient {
                 if once.claim() { cont.resume(returning: nil) }
             }
         }
-        if let err { throw MuseProtoError.fallback("订阅失败：\(err)") }
+        if let err {
+            lastDiagnostic = "订阅失败：\(err)"
+            throw MuseProtoError.fallback("订阅失败：\(err)")
+        }
+        subscribedKey = key
     }
 
     /// 发一句话，流式回调累计文本；返回最终文本。失败抛错，调用方回退网页。
@@ -1419,6 +1465,34 @@ final class MuseProtocolClient {
         case placeholder
     }
 
+    static func looksLikeImageSource(_ v: String) -> Bool {
+        let t = v.trimmingCharacters(in: .whitespaces)
+        if t.hasPrefix("data:image") { return true }
+        let clean = (t.split(separator: "?").first.map(String.init) ?? t).lowercased()
+        let exts = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"]
+        guard exts.contains(where: { clean.hasSuffix($0) }) else { return false }
+        return t.hasPrefix("http") || t.hasPrefix("sandbox://")
+            || t.hasPrefix("workspace/") || t.contains("/avatars/")
+            || t.contains("avatar-options")
+    }
+
+    /// 递归收集条目里所有图片来源字符串（去重、保序、上限 8）。
+    static func deepImageSources(_ root: Any) -> [String] {
+        var out: [String] = []
+        func scan(_ v: Any, _ depth: Int) {
+            if depth > 9 || out.count >= 8 { return }
+            if let str = v as? String {
+                if looksLikeImageSource(str), !out.contains(str) { out.append(str) }
+            } else if let d = v as? [String: Any] {
+                for (_, val) in d { scan(val, depth + 1) }
+            } else if let a = v as? [Any] {
+                for el in a { scan(el, depth + 1) }
+            }
+        }
+        scan(root, 0)
+        return out
+    }
+
     static func collectWidgets(_ roots: [Any]) -> [String: MuseWidget] {
         var out: [String: MuseWidget] = [:]
         func scan(_ v: Any, depth: Int) {
@@ -1453,14 +1527,23 @@ final class MuseProtocolClient {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty }
         guard let wid else { return nil }
-        var dataVal: Any = payload?["data"] ?? entry["data"] ?? NSNull()
+        let nested = (payload?["widget"] as? [String: Any])
+            ?? (entry["widget"] as? [String: Any])
+            ?? (payload?["presentation"] as? [String: Any])
+            ?? (entry["presentation"] as? [String: Any])
+        var dataVal: Any = payload?["data"] ?? entry["data"]
+            ?? nested?["data"] ?? nested ?? NSNull()
         if let str = dataVal as? String,
            let obj = try? JSONSerialization.jsonObject(with: Data(str.utf8)) {
             dataVal = obj
         }
         let dd = dataVal as? [String: Any]
         let kind = ((payload?["kind"] as? String) ?? (entry["kind"] as? String)
-                    ?? (dd?["kind"] as? String) ?? "").lowercased()
+                    ?? (dd?["kind"] as? String) ?? (dd?["type"] as? String)
+                    ?? (payload?["type"] as? String) ?? (entry["type"] as? String)
+                    ?? (nested?["kind"] as? String) ?? "").lowercased()
+        let titleHint = ((dd?["title"] as? String) ?? (payload?["title"] as? String)
+                         ?? (entry["title"] as? String) ?? "").lowercased()
 
         func clean(_ v: Any?) -> String? {
             guard let s = v as? String else { return nil }
@@ -1479,6 +1562,22 @@ final class MuseProtocolClient {
                     if !v.isEmpty { return v }
                 }
                 if let v = item[key] as? String, v.contains("/") { return v }
+            }
+            // 再深挖一层：任意嵌套字典/数组里像图片路径的字符串
+            for (_, val) in item {
+                if let sub = val as? [String: Any] {
+                    let v = imageSource(sub)
+                    if !v.isEmpty { return v }
+                } else if let arr = val as? [Any] {
+                    for el in arr {
+                        if let sub = el as? [String: Any] {
+                            let v = imageSource(sub)
+                            if !v.isEmpty { return v }
+                        }
+                    }
+                } else if let v = val as? String, Self.looksLikeImageSource(v) {
+                    return v
+                }
             }
             return ""
         }
@@ -1549,6 +1648,23 @@ final class MuseProtocolClient {
                 } else { parts.append(label) }
             }
             if !parts.isEmpty { return (wid, .text(parts.joined(separator: "\n"))) }
+        }
+
+        // 分享虚拟形象之类的分享卡：老板用不上，直接隐藏不占位
+        if kind.contains("share") || titleHint.contains("分享") {
+            return (wid, .text(""))
+        }
+        // 字段对不上时的深挖：条目里所有像图片来源的字符串，
+        // kind/标题带 image/avatar/choose/候选/选项，或图片>=2 张，就当候选卡渲染
+        let deep = Self.deepImageSources(entry)
+        let wantsImages = kind.contains("image") || kind.contains("avatar")
+            || kind.contains("choose") || kind.contains("option")
+            || titleHint.contains("image") || titleHint.contains("choose")
+            || titleHint.contains("候选") || titleHint.contains("选项")
+        if !deep.isEmpty, wantsImages || deep.count >= 2 {
+            return (wid, .imageOptions(deep.enumerated().map {
+                (label: "选项 \($0.offset + 1)", source: $0.element)
+            }))
         }
 
         let fallback = [dd?["markdown"], dd?["fallback_text"], dd?["fallbackText"],
