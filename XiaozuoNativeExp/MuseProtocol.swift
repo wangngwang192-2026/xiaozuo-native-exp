@@ -23,12 +23,21 @@ enum MuseProtoError: Error, LocalizedError {
 struct MuseSessionInfo: Identifiable, Hashable {
     let id: String
     var title: String
+    var updatedAt: Date? = nil
+    var unread: Int = 0
+}
+
+struct MuseSpaceInfo: Identifiable, Hashable {
+    let id: String
+    var title: String
+    var subtitle: String = ""
 }
 
 struct MuseHistoryMessage: Identifiable {
     let id: String
     let mine: Bool
     var text: String
+    var date: Date? = nil
 }
 
 // MARK: - Protobuf 最小编解码（varint + length-delimited）
@@ -734,8 +743,52 @@ final class MuseProtocolClient {
             guard let id = (row["session_id"] as? String) ?? (row["id"] as? String),
                   !id.isEmpty else { return nil }
             let title = (row["title"] as? String)?.trimmingCharacters(in: .whitespaces)
+            let updated = Self.parseDate(row["updated_at"] ?? row["last_message_at"]
+                                         ?? row["modified_at"] ?? row["created_at"])
+            let unread = (row["unread_count"] as? NSNumber)?.intValue
+                ?? (row["unread"] as? NSNumber)?.intValue ?? 0
             return MuseSessionInfo(id: id,
-                                   title: (title?.isEmpty == false) ? title! : "未命名会话")
+                                   title: (title?.isEmpty == false) ? title! : "未命名会话",
+                                   updatedAt: updated, unread: unread)
+        }
+    }
+
+    static func parseDate(_ v: Any?) -> Date? {
+        if let n = v as? NSNumber {
+            let t = n.doubleValue
+            return Date(timeIntervalSince1970: t > 1e12 ? t / 1000 : t)
+        }
+        if let str = v as? String, !str.isEmpty {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let d = f.date(from: str) { return d }
+            f.formatOptions = [.withInternetDateTime]
+            return f.date(from: str)
+        }
+        return nil
+    }
+
+    /// 空间列表（协议 /spaces，拉不到返回空，界面显示干净空状态）
+    func spacesList() async -> [MuseSpaceInfo] {
+        guard let (status, val) = try? await unaryJSON(verb: "GET", path: "/spaces",
+                                                       timeout: 12),
+              (200..<300).contains(status),
+              let root = try? Self.unwrapResult(val) else { return [] }
+        var rows: [[String: Any]] = []
+        if let d = root as? [String: Any] {
+            for key in ["spaces", "items", "data", "results"] {
+                if let a = d[key] as? [[String: Any]] { rows = a; break }
+            }
+        } else if let a = root as? [[String: Any]] { rows = a }
+        return rows.compactMap { row in
+            guard let id = (row["id"] as? String) ?? (row["space_id"] as? String)
+                    ?? (row["slug"] as? String), !id.isEmpty else { return nil }
+            let title = ((row["title"] as? String) ?? (row["name"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            let sub = ((row["description"] as? String) ?? (row["subtitle"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            return MuseSpaceInfo(id: id, title: title.isEmpty ? "未命名空间" : title,
+                                 subtitle: sub)
         }
     }
 
@@ -866,7 +919,10 @@ final class MuseProtocolClient {
                 ?? UUID().uuidString
             if seen.contains(mid) { continue }
             seen.insert(mid)
-            out.append(MuseHistoryMessage(id: mid, mine: role == "user", text: text))
+            let date = Self.parseDate(entry["created_at"] ?? entry["timestamp"]
+                                      ?? entry["ts"] ?? payload?["created_at"]
+                                      ?? payload?["timestamp"])
+            out.append(MuseHistoryMessage(id: mid, mine: role == "user", text: text, date: date))
         }
         return out
     }

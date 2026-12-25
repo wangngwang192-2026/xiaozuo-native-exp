@@ -1,4 +1,4 @@
-// 小左 v0.3.0 — 真 App 级界面：全屏单聊天、悬浮大头像、原生登录页
+// 小左 v0.3.1 — 真 App 级界面：全屏单聊天、悬浮大头像、原生登录页
 // 打开自动连接、断线自动重连；浏览器/分屏/开关等第三方痕迹全部隐藏。
 // 头像同步：上游叠号同款思路——从官方页面头像元素
 // ([data-hatch-avatar-host] video/img) 提取画面帧，定时+回前台刷新。
@@ -80,7 +80,7 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
 
     /// 头像+名字探针：选择器与上游叠号 webview_scripts.rs extractAvatar 一致；
     /// video 采样 6 帧做动画，img 采样 1 帧；canvas 被污染时回退返回 src URL。
-    func probeIdentity() async -> (name: String, frames: [Data], url: String)? {
+    func probeIdentity() async -> (name: String, frames: [Data], url: String, isVideo: Bool)? {
         let js = """
         const sleep = ms => new Promise(r => setTimeout(r, ms));
         let name = '';
@@ -116,40 +116,72 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
           '[class*="avatar" i] img',
           'img[alt*="avatar" i]'
         ];
-        let target = null;
+        const candidates = [];
         for (const sel of sels) {
           for (const el of document.querySelectorAll(sel)) {
             if (el.closest && el.closest('.landing-rebus-avatar-slot')) continue;
             const r = el.getBoundingClientRect();
             if (r.width > 520) continue;
-            if (el.tagName === 'IMG' && el.complete && el.naturalWidth >= 24) { target = el; break; }
-            if (el.tagName === 'VIDEO' && el.readyState >= 2 && el.videoWidth >= 24) { target = el; break; }
+            if (!candidates.includes(el)) candidates.push(el);
           }
-          if (target) break;
         }
-        if (!target) return JSON.stringify({name, frames: [], url: ''});
-        const src = target.currentSrc || target.src || target.poster || '';
-        const sw = target.tagName === 'VIDEO' ? target.videoWidth : target.naturalWidth;
-        const sh = target.tagName === 'VIDEO' ? target.videoHeight : target.naturalHeight;
-        const draw = () => {
+        // 优先 video（动画），且多段 video 逐个试
+        candidates.sort((a, b) => (b.tagName === 'VIDEO') - (a.tagName === 'VIDEO'));
+        const drawFrame = (el) => {
+          const sw = el.tagName === 'VIDEO' ? el.videoWidth : el.naturalWidth;
+          const sh = el.tagName === 'VIDEO' ? el.videoHeight : el.naturalHeight;
           const size = 240;
           const c = document.createElement('canvas');
           c.width = size; c.height = size;
           const ctx = c.getContext('2d');
           const side = Math.min(sw, sh);
-          ctx.drawImage(target, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, size, size);
-          return c.toDataURL('image/png');
+          ctx.drawImage(el, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, size, size);
+          const sig = ctx.getImageData(60, 60, 120, 120).data;
+          let sum = 0;
+          for (let i = 0; i < sig.length; i += 16) sum += sig[i] + sig[i + 1] * 2 + sig[i + 2] * 3;
+          return {url: c.toDataURL('image/png'), sum};
         };
-        try {
-          if (target.tagName === 'VIDEO') {
-            const frames = [];
-            for (let i = 0; i < 6; i++) { frames.push(draw()); await sleep(280); }
-            return JSON.stringify({name, frames, url: src.startsWith('http') ? src : ''});
+        for (const el of candidates) {
+          const src = el.currentSrc || el.src || el.poster || '';
+          const httpSrc = src.startsWith('http') ? src : '';
+          try {
+            if (el.tagName === 'VIDEO') {
+              el.muted = true; el.playsInline = true; el.loop = true;
+              el.style.visibility = 'visible'; el.style.opacity = '1';
+              try { await el.play(); } catch (_) {}
+              // 等画面真的推进
+              const t0 = el.currentTime;
+              for (let i = 0; i < 20 && el.currentTime - t0 < 0.15; i++) {
+                try { await el.play(); } catch (_) {}
+                await sleep(120);
+              }
+              if (el.readyState < 2 || el.videoWidth < 24) continue;
+              const frames = []; const sums = [];
+              for (let i = 0; i < 16; i++) {
+                const f = drawFrame(el);
+                frames.push(f.url); sums.push(f.sum);
+                await sleep(130);
+              }
+              const spread = Math.max(...sums) - Math.min(...sums);
+              const distinct = new Set(sums).size;
+              if (spread > 800 && distinct >= 4) {
+                return JSON.stringify({name, frames, url: httpSrc, animated: true});
+              }
+              // 帧无差异：有直链视频就交给原生播放器循环，没有就换下一个元素重试
+              if (httpSrc && /\\.(mp4|mov|webm)(\\?|$)/i.test(httpSrc)) {
+                return JSON.stringify({name, frames: [frames[0]], url: httpSrc, animated: false, video: true});
+              }
+              continue;
+            }
+            if (el.complete && el.naturalWidth >= 24) {
+              const f = drawFrame(el);
+              return JSON.stringify({name, frames: [f.url], url: httpSrc, animated: false});
+            }
+          } catch (_) {
+            if (httpSrc) return JSON.stringify({name, frames: [], url: httpSrc, animated: false, video: /\\.(mp4|mov|webm)(\\?|$)/i.test(httpSrc)});
           }
-          return JSON.stringify({name, frames: [draw()], url: src.startsWith('http') ? src : ''});
-        } catch (_) {
-          return JSON.stringify({name, frames: [], url: src.startsWith('http') ? src : ''});
         }
+        return JSON.stringify({name, frames: [], url: '', animated: false});
         """
         guard let result = try? await webView.callAsyncJavaScript(
                 js, arguments: [:], in: nil, contentWorld: .page),
@@ -166,7 +198,7 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
             }
         }
         if name.isEmpty && frames.isEmpty && url.isEmpty { return nil }
-        return (name, frames, url)
+        return (name, frames, url, (obj["video"] as? Bool) ?? false)
     }
 }
 
@@ -180,6 +212,7 @@ struct WebViewRepresentable: UIViewRepresentable {
 @MainActor
 final class AvatarStore: ObservableObject {
     @Published var image: UIImage? = nil
+    @Published var videoURL: URL? = nil
     @Published var name: String = "小左"
     private var lastKey = ""
     private let cacheURL = FileManager.default
@@ -195,14 +228,26 @@ final class AvatarStore: ObservableObject {
         }
     }
 
+    func clearCache() {
+        image = nil
+        videoURL = nil
+        name = "小左"
+        lastKey = ""
+        try? FileManager.default.removeItem(at: cacheURL)
+        UserDefaults.standard.removeObject(forKey: "avatarName")
+    }
+
     func refresh(from web: WebHolder) async {
         guard let probe = await web.probeIdentity() else { return }
         if !probe.name.isEmpty, probe.name != name {
             name = probe.name
             UserDefaults.standard.set(probe.name, forKey: "avatarName")
         }
+        if probe.isVideo, let u = URL(string: probe.url), videoURL != u {
+            videoURL = u
+        }
         var frameData = probe.frames
-        if frameData.isEmpty, !probe.url.isEmpty,
+        if frameData.isEmpty, !probe.url.isEmpty, !probe.isVideo,
            let u = URL(string: probe.url),
            let (d, _) = try? await URLSession.shared.data(from: u),
            UIImage(data: d) != nil {
@@ -215,10 +260,9 @@ final class AvatarStore: ObservableObject {
         let imgs = frameData.compactMap { UIImage(data: $0) }
         guard !imgs.isEmpty else { return }
         if imgs.count > 1 {
-            // 往返序列更顺：1 2 3 4 5 6 5 3（上游同款）
-            var seq = imgs
-            if imgs.count >= 6 { seq = [imgs[0], imgs[1], imgs[2], imgs[3], imgs[4], imgs[5], imgs[4], imgs[2]] }
-            image = UIImage.animatedImage(with: seq, duration: Double(seq.count) * 0.28)
+            // 16 帧采样（130ms/帧）直接循环，呼吸眨眼连续动
+            image = UIImage.animatedImage(with: imgs, duration: Double(imgs.count) * 0.13)
+            if !probe.isVideo { videoURL = nil }
         } else {
             image = imgs[0]
         }
@@ -293,6 +337,10 @@ struct ChatMessage: Identifiable {
     let mine: Bool
     var text: String
     var imageData: Data? = nil
+    var date: Date? = nil
+    var failed: Bool = false
+    var retryText: String? = nil
+    var retryImage: Data? = nil
 }
 
 enum ConnPhase { case checking, loggedOut, connecting, connected, reconnecting }
@@ -307,6 +355,9 @@ final class ChatModel: ObservableObject {
     @Published var toast: String? = nil
     @Published var approvals: [MuseApproval] = []
     @Published var sending = false
+    @Published var spaces: [MuseSpaceInfo] = []
+    @Published var spacesLoaded = false
+    private var historyLimit = 40
     var web: WebHolder? = nil
     var avatar: AvatarStore? = nil
     private var client: MuseProtocolClient? = nil
@@ -447,6 +498,7 @@ final class ChatModel: ObservableObject {
     }
 
     func selectSession(_ id: String) {
+        historyLimit = 40
         selectedSessionId = id
         Task { await loadHistory() }
     }
@@ -467,8 +519,60 @@ final class ChatModel: ObservableObject {
 
     func loadHistory() async {
         guard let client else { return }
-        if let hist = try? await client.history(sessionId: selectedSessionId, limit: 40) {
-            messages = hist.map { ChatMessage(mine: $0.mine, text: $0.text) }
+        if let hist = try? await client.history(sessionId: selectedSessionId,
+                                                limit: historyLimit) {
+            messages = hist.map { ChatMessage(mine: $0.mine, text: $0.text, date: $0.date) }
+        }
+    }
+
+    /// 下拉加载更早历史：扩大窗口重拉（协议只有 limit）
+    func loadEarlier() async {
+        guard historyLimit < 400 else { return }
+        historyLimit = min(historyLimit * 2, 400)
+        await loadHistory()
+    }
+
+    func loadSpaces() async {
+        guard let client else { spacesLoaded = true; return }
+        spaces = await client.spacesList()
+        spacesLoaded = true
+    }
+
+    var activityText: String {
+        if sending {
+            return (messages.last?.text == "…" || messages.last?.text.isEmpty == true)
+                ? "思考中" : "正在回复"
+        }
+        return statusText
+    }
+
+    /// 重置账号：只清本机登录态与缓存，不删服务器账号
+    func resetAccount() {
+        avatar?.clearCache()
+        logout()
+    }
+
+    func clearLocalCache() {
+        avatar?.clearCache()
+        toast = "缓存已清除"
+        refreshAvatarNow()
+    }
+
+    func checkUpdate() {
+        Task {
+            let cur = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+            guard let u = URL(string: "https://raw.githubusercontent.com/wangngwang192-2026/xiaozuo-native-exp/main/project.yml"),
+                  let (d, _) = try? await URLSession.shared.data(from: u),
+                  let text = String(data: d, encoding: .utf8) else {
+                toast = "检查更新失败，稍后再试"
+                return
+            }
+            var latest = ""
+            for line in text.split(whereSeparator: \.isNewline) where line.contains("MARKETING_VERSION") {
+                latest = line.split(separator: "\"").dropFirst().first.map(String.init) ?? ""
+            }
+            toast = (!latest.isEmpty && latest != cur)
+                ? "有新版本 \(latest)，当前 \(cur)" : "已是最新版本 \(cur)"
         }
     }
 
@@ -486,7 +590,7 @@ final class ChatModel: ObservableObject {
         }
         input = ""
         sending = true
-        messages.append(ChatMessage(mine: true, text: t, imageData: imageJPEG))
+        messages.append(ChatMessage(mine: true, text: t, imageData: imageJPEG, date: Date()))
         messages.append(ChatMessage(mine: false, text: "…"))
         let idx = messages.count - 1
         let sid = selectedSessionId
@@ -505,7 +609,10 @@ final class ChatModel: ObservableObject {
                 await refreshSessions()
             } catch {
                 if idx < messages.count {
-                    messages[idx].text = "没发出去，正在重连，好了再发一次"
+                    messages[idx].text = "没发出去"
+                    messages[idx].failed = true
+                    messages[idx].retryText = t
+                    messages[idx].retryImage = imageJPEG
                 }
                 reconnect()
             }
@@ -516,6 +623,12 @@ final class ChatModel: ObservableObject {
     func sendOption(_ text: String) {
         input = text
         send()
+    }
+
+    func retry(_ message: ChatMessage) {
+        messages.removeAll { $0.id == message.id }
+        input = message.retryText ?? ""
+        send(imageJPEG: message.retryImage)
     }
 }
 
@@ -620,15 +733,54 @@ struct LoginView: View {
     }
 }
 
+struct AvatarVideoView: UIViewRepresentable {
+    let url: URL
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView()
+        let player = AVPlayer(url: url)
+        player.isMuted = true
+        let layer = AVPlayerLayer(player: player)
+        layer.videoGravity = .resizeAspectFill
+        v.layer.addSublayer(layer)
+        context.coordinator.player = player
+        context.coordinator.layer = layer
+        NotificationCenter.default.addObserver(
+            context.coordinator, selector: #selector(Coordinator.loop),
+            name: .AVPlayerItemDidPlayToEndTime, object: player.currentItem)
+        player.play()
+        return v
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.layer?.frame = uiView.bounds
+        if context.coordinator.player?.timeControlStatus != .playing {
+            context.coordinator.player?.play()
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    final class Coordinator {
+        var player: AVPlayer? = nil
+        var layer: AVPlayerLayer? = nil
+        @objc func loop() {
+            player?.seek(to: .zero)
+            player?.play()
+        }
+    }
+}
+
 struct AvatarCircle: View {
     let image: UIImage?
+    var videoURL: URL? = nil
     var size: CGFloat = 110
     var body: some View {
         ZStack {
             Circle().fill(LinearGradient(
                 colors: [Color.pink.opacity(0.55), Color.purple.opacity(0.55)],
                 startPoint: .topLeading, endPoint: .bottomTrailing))
-            if let image {
+            if let videoURL {
+                AvatarVideoView(url: videoURL)
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+            } else if let image {
                 Image(uiImage: image)
                     .resizable().scaledToFill()
                     .frame(width: size, height: size)
@@ -644,68 +796,156 @@ struct AvatarCircle: View {
     }
 }
 
-// MARK: - 聊天界面（全屏，头像悬浮固定）
+// MARK: - 聊天界面（全屏，头像悬浮固定，透明 dock）
+enum AppTab: String, CaseIterable {
+    case chat = "聊天", spaces = "空间", feed = "动态", ideas = "想法", goals = "目标"
+    var icon: String {
+        switch self {
+        case .chat: return "bubble.left.and.bubble.right.fill"
+        case .spaces: return "square.grid.2x2.fill"
+        case .feed: return "newspaper.fill"
+        case .ideas: return "lightbulb.fill"
+        case .goals: return "target"
+        }
+    }
+}
+
+struct BottomMarkerKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct ChatView: View {
     let web: WebHolder
     @ObservedObject var avatar: AvatarStore
     @ObservedObject var chat: ChatModel
+    @State private var tab: AppTab = .chat
     @State private var drawerOpen = false
+    @State private var drawerDrag: CGFloat = 0
     @State private var pickedItem: PhotosPickerItem? = nil
     @State private var pendingImage: Data? = nil
     @StateObject private var dictation = Dictation()
     @State private var presentedApproval: MuseApproval? = nil
+    @State private var showSettings = false
+    @State private var kbHeight: CGFloat = 0
+    @State private var atBottom = true
     @FocusState private var inputFocused: Bool
 
     var body: some View {
-        ZStack(alignment: .top) {
-            // 隐藏网页层保活（头像同步用），不露痕迹、不挡触摸
-            WebViewRepresentable(webView: web.webView)
-                .frame(width: 390, height: 700)
-                .opacity(0.001)
-                .allowsHitTesting(false)
+        GeometryReader { geo in
+            ZStack(alignment: .top) {
+                WebViewRepresentable(webView: web.webView)
+                    .frame(width: 390, height: 700)
+                    .opacity(0.001)
+                    .allowsHitTesting(false)
 
-            messageList
-
-            // 悬浮大头像：固定大小、不占布局，消息从其下方穿过
-            VStack(spacing: 4) {
-                AvatarCircle(image: avatar.image, size: 110)
-                    .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
-                HStack(spacing: 5) {
-                    Text(avatar.name).font(.system(size: 15, weight: .semibold))
-                    Circle()
-                        .fill(chat.phase == .connected ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text(chat.statusText).font(.caption).foregroundColor(.secondary)
+                if tab == .chat {
+                    messageList(geo: geo)
+                } else {
+                    tabPage(geo: geo)
                 }
-                .padding(.horizontal, 12).padding(.vertical, 4)
-                .background(.ultraThinMaterial, in: Capsule())
-            }
-            .padding(.top, 6)
 
-            // 左上会话、右上新会话（都是真能用的）
-            HStack {
-                floatingButton("line.3.horizontal") {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                        drawerOpen = true
+                // 悬浮大头像：锚定顶部安全区，键盘开合纹丝不动
+                if tab == .chat {
+                    VStack(spacing: 4) {
+                        AvatarCircle(image: avatar.image, videoURL: avatar.videoURL, size: 110)
+                            .overlay(
+                                Circle().stroke(
+                                    chat.sending ? Color.orange.opacity(0.85)
+                                                 : Color.white.opacity(0.9),
+                                    lineWidth: chat.sending ? 3 : 2))
+                            .scaleEffect(chat.sending ? 1.03 : 1.0)
+                            .animation(chat.sending
+                                       ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true)
+                                       : .default, value: chat.sending)
+                            .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
+                            .onTapGesture { showSettings = true }
+                        HStack(spacing: 5) {
+                            Text(avatar.name).font(.system(size: 15, weight: .semibold))
+                            Circle()
+                                .fill(chat.phase == .connected ? Color.green : Color.orange)
+                                .frame(width: 8, height: 8)
+                            Text(chat.activityText).font(.caption).foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 4)
+                        .background(.ultraThinMaterial, in: Capsule())
                     }
-                    Task { await chat.refreshSessions() }
+                    .padding(.top, geo.safeAreaInsets.top + 4)
+                    .zIndex(5)
                 }
-                Spacer()
-                floatingButton("square.and.pencil") { chat.newSession() }
-            }
-            .padding(.horizontal, 14).padding(.top, 10)
 
-            if drawerOpen { drawer }
+                HStack {
+                    floatingButton("line.3.horizontal") {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) {
+                            drawerOpen = true
+                        }
+                        Task { await chat.refreshSessions() }
+                    }
+                    Spacer()
+                    if tab == .chat {
+                        floatingButton("square.and.pencil") { chat.newSession() }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, geo.safeAreaInsets.top + 10)
+                .zIndex(6)
+
+                // 底部：输入框 + 透明 dock，整体随键盘丝滑上移
+                VStack(spacing: 0) {
+                    if tab == .chat { inputBar }
+                    if kbHeight < 10 { dockBar }
+                }
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, kbHeight > 10 ? 6 : max(geo.safeAreaInsets.bottom - 6, 4))
+                .offset(y: -kbHeight)
+                .zIndex(7)
+
+                if tab == .chat && !atBottom {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button {
+                                NotificationCenter.default.post(
+                                    name: .scrollChatToBottom, object: nil)
+                            } label: {
+                                Label("回到底部", systemImage: "arrow.down")
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12).padding(.vertical, 8)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+                            }
+                            .padding(.trailing, 16)
+                        }
+                    }
+                    .padding(.bottom, kbHeight + 150)
+                    .zIndex(8)
+                }
+
+                drawer(geo: geo).zIndex(10)
+            }
+            .background(Color(.systemBackground))
+            .ignoresSafeArea(.keyboard, edges: .bottom)
         }
-        .background(Color(.systemBackground))
-        .safeAreaInset(edge: .bottom) { inputBar }
         .overlay(alignment: .bottom) {
             if let toast = chat.toast {
                 Text(toast)
                     .font(.caption)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.bottom, 84)
+                    .padding(.bottom, kbHeight + 150)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey]
+                    as? CGRect else { return }
+            let screenH = UIScreen.main.bounds.height
+            let h = max(0, screenH - frame.minY)
+            let dur = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey]
+                       as? NSNumber)?.doubleValue ?? 0.25
+            withAnimation(.easeOut(duration: max(dur, 0.15))) {
+                kbHeight = h > 60 ? h : 0
             }
         }
         .onChange(of: chat.approvals.map { $0.id }) { _ in
@@ -738,6 +978,9 @@ struct ChatView: View {
             .presentationDetents([.medium])
             .interactiveDismissDisabled()
         }
+        .sheet(isPresented: $showSettings) {
+            SettingsView(avatar: avatar, chat: chat)
+        }
         .onChange(of: pickedItem) { item in
             guard let item else { return }
             Task {
@@ -748,9 +991,10 @@ struct ChatView: View {
                 pickedItem = nil
             }
         }
-        .onAppear {
-            dictation.onText = { text in chat.input = text }
+        .onChange(of: tab) { t in
+            if t == .spaces { Task { await chat.loadSpaces() } }
         }
+        .onAppear { dictation.onText = { text in chat.input = text } }
     }
 
     private func floatingButton(_ icon: String, action: @escaping () -> Void) -> some View {
@@ -764,30 +1008,151 @@ struct ChatView: View {
         }
     }
 
-    private var messageList: some View {
+    // 玻璃拟态超透 dock：几乎全透明、轻微模糊，记录从下方透出
+    private var dockBar: some View {
+        HStack(spacing: 0) {
+            ForEach(AppTab.allCases, id: \.self) { t in
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) { tab = t }
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: t.icon)
+                            .font(.system(size: 20, weight: tab == t ? .bold : .regular))
+                        Text(t.rawValue).font(.system(size: 10, weight: tab == t ? .semibold : .regular))
+                    }
+                    .foregroundColor(tab == t ? .primary : .secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(tab == t ? Color.primary.opacity(0.08) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 14))
+                }
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 5)
+        .background {
+            RoundedRectangle(cornerRadius: 24)
+                .fill(.ultraThinMaterial)
+                .opacity(0.45)
+                .overlay(RoundedRectangle(cornerRadius: 24)
+                    .stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+        }
+        .padding(.horizontal, 14)
+    }
+
+    @ViewBuilder
+    private func tabPage(geo: GeometryProxy) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(tab.rawValue)
+                    .font(.system(size: 30, weight: .bold))
+                    .padding(.top, geo.safeAreaInsets.top + 54)
+                if tab == .spaces {
+                    if chat.spaces.isEmpty {
+                        emptyState(icon: "square.grid.2x2",
+                                   text: chat.spacesLoaded ? "还没有空间" : "正在加载…")
+                    } else {
+                        ForEach(chat.spaces) { sp in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(sp.title).font(.headline)
+                                if !sp.subtitle.isEmpty {
+                                    Text(sp.subtitle).font(.subheadline)
+                                        .foregroundColor(.secondary).lineLimit(2)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(16)
+                            .background(Color(.secondarySystemBackground),
+                                        in: RoundedRectangle(cornerRadius: 16))
+                        }
+                    }
+                } else {
+                    emptyState(icon: tab.icon, text: "这里还没有内容")
+                }
+                Color.clear.frame(height: 120)
+            }
+            .padding(.horizontal, 18)
+        }
+    }
+
+    private func emptyState(icon: String, text: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: icon).font(.system(size: 40)).foregroundColor(.secondary)
+            Text(text).font(.subheadline).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 70)
+    }
+
+    private func messageList(geo: GeometryProxy) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 14) {
-                    Color.clear.frame(height: 168)  // 初始让位悬浮头像，滚动时消息穿到头像下
-                    ForEach(chat.messages) { m in
+                    Color.clear.frame(height: geo.safeAreaInsets.top + 168)
+                    ForEach(Array(chat.messages.enumerated()), id: \.element.id) { i, m in
+                        if let label = timeLabel(at: i) {
+                            Text(label)
+                                .font(.caption2).foregroundColor(.secondary)
+                                .padding(.horizontal, 10).padding(.vertical, 3)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
+                        }
                         MessageRow(message: m, chat: chat)
                             .id(m.id)
+                        if m.mine && i == chat.messages.count - 1 && !m.failed {
+                            Text(chat.sending ? "发送中…" : "已发送")
+                                .font(.caption2).foregroundColor(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
                     }
-                    Color.clear.frame(height: 8).id("bottom")
+                    Color.clear.frame(height: 8)
+                        .id("bottom")
+                        .background(GeometryReader { g in
+                            Color.clear.preference(
+                                key: BottomMarkerKey.self,
+                                value: g.frame(in: .global).minY)
+                        })
                 }
                 .padding(.horizontal, 16)
+                .padding(.bottom, kbHeight + 148)
             }
+            .coordinateSpace(name: "chatScroll")
             .scrollDismissesKeyboard(.interactively)
+            .refreshable { await chat.loadEarlier() }
+            .onPreferenceChange(BottomMarkerKey.self) { y in
+                atBottom = y < geo.size.height + 220
+            }
             .onChange(of: chat.messages.count) { _ in
-                withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                if atBottom {
+                    withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
             }
             .onChange(of: chat.messages.last?.text) { _ in
-                proxy.scrollTo("bottom", anchor: .bottom)
+                if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
+            .onChange(of: kbHeight) { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                    withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .scrollChatToBottom)) { _ in
+                withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onAppear {
-                proxy.scrollTo("bottom", anchor: .bottom)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
         }
+    }
+
+    private func timeLabel(at i: Int) -> String? {
+        guard let d = chat.messages[i].date else { return nil }
+        if i > 0, let prev = chat.messages[i - 1].date,
+           d.timeIntervalSince(prev) < 1800 { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = Calendar.current.isDateInToday(d) ? "HH:mm" : "M月d日 HH:mm"
+        return f.string(from: d)
     }
 
     private var inputBar: some View {
@@ -819,7 +1184,7 @@ struct ChatView: View {
                 }
                 HStack(alignment: .bottom, spacing: 6) {
                     TextField("消息", text: $chat.input, axis: .vertical)
-                        .lineLimit(1...5)
+                        .lineLimit(1...6)
                         .focused($inputFocused)
                         .padding(.vertical, 9)
                     if chat.input.trimmingCharacters(in: .whitespaces).isEmpty && pendingImage == nil {
@@ -852,31 +1217,36 @@ struct ChatView: View {
             .padding(.horizontal, 12)
         }
         .padding(.vertical, 8)
-        .background(.ultraThinMaterial)
     }
 
-    private var drawer: some View {
+    // 会话抽屉：弹簧滑入 + 遮罩淡入 + 拖拽关闭，顶部留安全区
+    private func drawer(geo: GeometryProxy) -> some View {
         ZStack(alignment: .leading) {
-            Color.black.opacity(0.25)
+            Color.black.opacity(drawerOpen ? 0.28 : 0)
                 .ignoresSafeArea()
-                .onTapGesture {
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                        drawerOpen = false
-                    }
-                }
+                .allowsHitTesting(drawerOpen)
+                .onTapGesture { closeDrawer() }
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 10) {
-                    AvatarCircle(image: avatar.image, size: 44)
-                    Text(avatar.name).font(.headline)
+                    AvatarCircle(image: avatar.image, videoURL: avatar.videoURL, size: 44)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(avatar.name).font(.headline)
+                        Text(chat.statusText).font(.caption).foregroundColor(.secondary)
+                    }
                     Spacer()
+                    Button { showSettings = true } label: {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 18)).foregroundColor(.secondary)
+                    }
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, geo.safeAreaInsets.top + 14)
+                .padding(.bottom, 12)
                 Button {
                     chat.newSession()
-                    withAnimation { drawerOpen = false }
+                    closeDrawer()
                 } label: {
-                    Label("新会话", systemImage: "square.and.pencil")
-                        .font(.body)
+                    Label("新会话", systemImage: "square.and.pencil").font(.body)
                 }
                 .padding(.horizontal, 16).padding(.vertical, 10)
                 Divider().padding(.horizontal, 16)
@@ -885,17 +1255,30 @@ struct ChatView: View {
                         ForEach(chat.sessions) { sess in
                             Button {
                                 chat.selectSession(sess.id)
-                                withAnimation { drawerOpen = false }
+                                closeDrawer()
                             } label: {
-                                Text(sess.title)
-                                    .font(.subheadline)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 12).padding(.vertical, 10)
-                                    .background(chat.selectedSessionId == sess.id
-                                                ? Color(.secondarySystemBackground)
-                                                : Color.clear)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                HStack(spacing: 8) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(sess.title)
+                                            .font(.subheadline).lineLimit(1)
+                                        if let d = sess.updatedAt {
+                                            Text(relativeTime(d))
+                                                .font(.caption2).foregroundColor(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if sess.unread > 0 {
+                                        Text("\(sess.unread)")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 7).padding(.vertical, 2)
+                                            .background(Color.red, in: Capsule())
+                                    }
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 10)
+                                .background(chat.selectedSessionId == sess.id
+                                            ? Color(.secondarySystemBackground) : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
                             }
                             .foregroundColor(.primary)
                         }
@@ -903,20 +1286,148 @@ struct ChatView: View {
                     .padding(8)
                 }
                 Divider().padding(.horizontal, 16)
+                Button {
+                    closeDrawer()
+                    showSettings = true
+                } label: {
+                    Label("设置", systemImage: "gearshape")
+                }
+                .foregroundColor(.primary)
+                .padding(.horizontal, 16).padding(.top, 14)
                 Button(role: .destructive) {
-                    withAnimation { drawerOpen = false }
+                    closeDrawer()
                     chat.logout()
                 } label: {
                     Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
                 }
                 .padding(16)
+                .padding(.bottom, max(geo.safeAreaInsets.bottom - 8, 0))
             }
             .frame(width: 300)
             .frame(maxHeight: .infinity)
             .background(Color(.systemBackground))
-            .transition(.move(edge: .leading))
+            .shadow(color: .black.opacity(0.18), radius: 18, x: 4)
+            .offset(x: (drawerOpen ? 0 : -330) + drawerDrag)
+            .gesture(
+                DragGesture()
+                    .onChanged { v in
+                        if drawerOpen { drawerDrag = min(0, v.translation.width) }
+                    }
+                    .onEnded { v in
+                        if v.translation.width < -70 || v.predictedEndTranslation.width < -140 {
+                            closeDrawer()
+                        } else {
+                            withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+                                drawerDrag = 0
+                            }
+                        }
+                    })
         }
-        .ignoresSafeArea()
+        .ignoresSafeArea(.container, edges: .vertical)
+        .allowsHitTesting(drawerOpen)
+    }
+
+    private func closeDrawer() {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.85)) {
+            drawerOpen = false
+            drawerDrag = 0
+        }
+    }
+
+    private func relativeTime(_ d: Date) -> String {
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.unitsStyle = .abbreviated
+        return f.localizedString(for: d, relativeTo: Date())
+    }
+}
+
+extension Notification.Name {
+    static let scrollChatToBottom = Notification.Name("scrollChatToBottom")
+}
+
+// MARK: - 设置
+struct SettingsView: View {
+    @ObservedObject var avatar: AvatarStore
+    @ObservedObject var chat: ChatModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmReset = false
+    @State private var confirmLogout = false
+
+    private var version: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return "\(v) (\(b))"
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 14) {
+                        AvatarCircle(image: avatar.image, videoURL: avatar.videoURL, size: 56)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(avatar.name).font(.headline)
+                            Text(chat.statusText).font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                Section {
+                    Button { chat.refreshAvatarNow() } label: {
+                        Label("重新同步头像", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Button { chat.clearLocalCache() } label: {
+                        Label("清除缓存", systemImage: "trash")
+                    }
+                    Button { chat.checkUpdate() } label: {
+                        Label("检查更新", systemImage: "arrow.down.circle")
+                    }
+                }
+                Section {
+                    Button(role: .destructive) { confirmLogout = true } label: {
+                        Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                    Button(role: .destructive) { confirmReset = true } label: {
+                        Label("重置账号", systemImage: "arrow.counterclockwise")
+                    }
+                } footer: {
+                    Text("重置只清除这台手机上的登录状态和缓存，不会删除你的账号和聊天记录。")
+                }
+                Section {
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text(version).foregroundColor(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .confirmationDialog("重置账号？", isPresented: $confirmReset,
+                                titleVisibility: .visible) {
+                Button("重置并回到登录页", role: .destructive) {
+                    dismiss()
+                    chat.resetAccount()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将清除本机登录状态、头像和本地缓存，回到登录页。服务器上的账号和聊天记录不会被删除。")
+            }
+            .confirmationDialog("退出登录？", isPresented: $confirmLogout,
+                                titleVisibility: .visible) {
+                Button("退出登录", role: .destructive) {
+                    dismiss()
+                    chat.logout()
+                }
+                Button("取消", role: .cancel) {}
+            }
+        }
     }
 }
 
@@ -938,6 +1449,12 @@ struct MessageRow: View {
                 }
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
                     segmentView(seg)
+                }
+                if message.failed {
+                    Button { chat.retry(message) } label: {
+                        Label("发送失败，点按重试", systemImage: "exclamationmark.circle.fill")
+                            .font(.caption).foregroundColor(.red)
+                    }
                 }
             }
             if !message.mine { Spacer(minLength: 24) }
