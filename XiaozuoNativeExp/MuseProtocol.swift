@@ -1336,6 +1336,28 @@ final class MuseProtocolClient {
         return "file"
     }
 
+    /// 媒体来源规范化键：同一文件不同表示(sandbox/workspace/fs/raw/http
+    /// 带查询参数)归一到同一键，三层去重共用，治一图变四图。
+    static func canonicalMediaKey(_ source: String) -> String {
+        var s = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("data:") { return "data:\(s.count)-\(s.prefix(64))" }
+        s = s.split(separator: "?").first.map(String.init) ?? s
+        s = s.split(separator: "#").first.map(String.init) ?? s
+        s = s.removingPercentEncoding ?? s
+        for pre in ["sandbox://", "/fs/raw/", "/media/raw/", "fs/raw/", "media/raw/"] {
+            if let r = s.range(of: pre) { s = String(s[r.upperBound...]); break }
+        }
+        if s.hasPrefix("http://") || s.hasPrefix("https://") {
+            if let u = URL(string: s) { s = u.path }
+        }
+        while s.hasPrefix("/") { s.removeFirst() }
+        if s.hasPrefix("home/"), let r = s.range(of: "workspace/") {
+            s = String(s[r.lowerBound...])
+        }
+        if s.hasPrefix("workspace/") { s = String(s.dropFirst("workspace/".count)) }
+        return s.lowercased()
+    }
+
     /// 递归收集结构化媒体字段（attachments/resources/images/files/media 等），
     /// 正文里的 sandbox 链接由 UI 层分类渲染，这里不重复收。
     static func collectMedia(_ roots: [Any], excludeUserUploads: Bool = false) -> [MuseMediaItem] {
@@ -1346,7 +1368,7 @@ final class MuseProtocolClient {
             guard !src.isEmpty, out.count < 24 else { return }
             if excludeUserUploads,
                src.lowercased().contains("workspace/user/files/") { return }
-            let key = src.hasPrefix("data:") ? "data:\(src.count)-\(src.prefix(64))" : src
+            let key = canonicalMediaKey(src)
             guard seen.insert(key).inserted else { return }
             let fallback = (src.split(separator: "?").first.map(String.init) ?? src)
             let nm = name.isEmpty ? (fallback as NSString).lastPathComponent : name
@@ -1441,9 +1463,14 @@ final class MuseProtocolClient {
 
     /// 把媒体拼成 UI 标记块附在正文后（正文已含同源链接的不重复）。
     static func appendMedia(_ text: String, _ items: [MuseMediaItem]) -> String {
+        var seenKeys = Set<String>()
         let fresh = items.filter { item in
-            !text.contains(item.source)
-                && !text.contains((item.source as NSString).lastPathComponent)
+            let key = canonicalMediaKey(item.source)
+            guard seenKeys.insert(key).inserted else { return false }
+            // 正文已含同源(任一表示)不再附块
+            let base = (key as NSString).lastPathComponent
+            return !text.contains(item.source) && !text.contains(key)
+                && (base.isEmpty || !text.lowercased().contains(base))
         }
         guard !fresh.isEmpty else { return text }
         let block = "[[muse_media]]\n"
@@ -1482,7 +1509,10 @@ final class MuseProtocolClient {
         func scan(_ v: Any, _ depth: Int) {
             if depth > 9 || out.count >= 8 { return }
             if let str = v as? String {
-                if looksLikeImageSource(str), !out.contains(str) { out.append(str) }
+                if looksLikeImageSource(str),
+                   !out.contains(where: { canonicalMediaKey($0) == canonicalMediaKey(str) }) {
+                    out.append(str)
+                }
             } else if let d = v as? [String: Any] {
                 for (_, val) in d { scan(val, depth + 1) }
             } else if let a = v as? [Any] {

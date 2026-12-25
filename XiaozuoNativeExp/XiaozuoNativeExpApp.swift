@@ -1,4 +1,4 @@
-// Muse v0.3.7 — 汲取主力版:键盘系统同曲线+消息区冻结不重排/头像三态光环/少重绘
+// Muse v0.3.8 — 汲取主力版:键盘系统同曲线+消息区冻结不重排/头像三态光环/少重绘
 // 打开自动连接、断线自动重连；浏览器/分屏/开关等第三方痕迹全部隐藏。
 // 头像同步：上游叠号同款思路——从官方页面头像元素
 // ([data-hatch-avatar-host] video/img) 提取画面帧，定时+回前台刷新。
@@ -308,6 +308,9 @@ final class AvatarStore: ObservableObject {
     private let cacheURL = FileManager.default
         .urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("avatar.png")
+    private let videoCacheURL = FileManager.default
+        .urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("avatar.mp4")
 
     /// 名字合理性门：分享按钮文案（「分享这个虚拟形象」等）不是名字，拒绝。
     static func isPlausibleName(_ n: String) -> Bool {
@@ -325,6 +328,11 @@ final class AvatarStore: ObservableObject {
         if let d = try? Data(contentsOf: cacheURL), let img = UIImage(data: d) {
             image = img
         }
+        // 上次下载的官方动态头像本地文件：重启立刻真动画，不等探针
+        if FileManager.default.fileExists(atPath: videoCacheURL.path) {
+            videoURL = videoCacheURL
+            lastSrc = UserDefaults.standard.string(forKey: "avatarVideoSrc") ?? ""
+        }
         if let n = UserDefaults.standard.string(forKey: "avatarNameV3"),
            Self.isPlausibleName(n) {
             name = n
@@ -338,7 +346,9 @@ final class AvatarStore: ObservableObject {
         lastKey = ""
         lastSrc = ""
         try? FileManager.default.removeItem(at: cacheURL)
+        try? FileManager.default.removeItem(at: videoCacheURL)
         UserDefaults.standard.removeObject(forKey: "avatarNameV3")
+        UserDefaults.standard.removeObject(forKey: "avatarVideoSrc")
     }
 
     /// 协议侧（session/list 等）提取到的名字，与页面探针同一同步周期更新。
@@ -356,9 +366,33 @@ final class AvatarStore: ObservableObject {
             UserDefaults.standard.set(probe.name, forKey: "avatarNameV3")
         }
         if probe.isVideo, let u = URL(string: probe.url) {
-            if videoURL != u { videoURL = u }
+            // 带登录态下载到本地再播：直链需 Cookie/blob 时远程播会静图，
+            // 本地文件 AVPlayerLooper 无缝循环且重启即动。
+            if probe.url != lastSrc
+                || !FileManager.default.fileExists(atPath: videoCacheURL.path) {
+                var req = URLRequest(url: u)
+                let snap = await web.cookieSnapshot()
+                if !snap.header.isEmpty,
+                   (u.host ?? "").hasSuffix("muse.ai") {
+                    req.setValue(snap.header, forHTTPHeaderField: "Cookie")
+                }
+                if let (d, resp) = try? await URLSession.shared.data(for: req),
+                   (resp as? HTTPURLResponse)?.statusCode == 200,
+                   d.count > 10_000,
+                   d.range(of: Data("ftyp".utf8)) != nil {
+                    try? d.write(to: videoCacheURL, options: .atomic)
+                    UserDefaults.standard.set(probe.url, forKey: "avatarVideoSrc")
+                    videoURL = videoCacheURL
+                    lastSrc = probe.url
+                    return
+                }
+                // 下载失败才退远程直链试播，不静图冒充
+                if videoURL != u { videoURL = u }
+            } else if videoURL != videoCacheURL {
+                videoURL = videoCacheURL
+            }
             lastSrc = probe.url
-            return  // 直链视频交给播放器无缝循环，不再采样
+            return
         }
         var frameData = probe.frames
         if frameData.isEmpty, !probe.url.isEmpty,
@@ -379,7 +413,7 @@ final class AvatarStore: ObservableObject {
             return r.image { _ in img.draw(at: .zero) }
         }
         guard !imgs.isEmpty else { return }
-        if imgs.count > 1 {
+        if imgs.count > 1, Set(frameData.map { $0.count }).count >= 4 {
             // 60 帧完整循环，时长按原视频一个 loop，首尾相接无停顿
             let dur = probe.loop > 0.5 ? probe.loop : Double(imgs.count) / 12.0
             image = UIImage.animatedImage(with: imgs, duration: dur)
@@ -1209,6 +1243,14 @@ struct BottomMarkerKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+/// ignoresSafeArea(.all) 后 geo.safeAreaInsets.top 不可靠(接近0)，
+/// 直接读 key window 真实安全区，兜底灵动岛机型 59。
+func windowTopInset(_ geo: GeometryProxy) -> CGFloat {
+    let win = UIApplication.shared.connectedScenes
+        .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+    return max(geo.safeAreaInsets.top, win?.safeAreaInsets.top ?? 0, 59)
+}
+
 struct ChatView: View {
     let web: WebHolder
     @ObservedObject var avatar: AvatarStore
@@ -1224,6 +1266,7 @@ struct ChatView: View {
     @State private var kbHeight: CGFloat = 0
     @State private var lastKbTarget: CGFloat = -1
     @State private var atBottom = true
+    @State private var wasAtBottomBeforeKeyboard = true
     @FocusState private var inputFocused: Bool
     @Namespace private var dockNS
 
@@ -1281,7 +1324,7 @@ struct ChatView: View {
                             .transition(.opacity)
                         }
                     }
-                    .padding(.top, geo.safeAreaInsets.top + 2)
+                    .padding(.top, windowTopInset(geo) + 8)
                     .zIndex(5)
                 }
 
@@ -1298,7 +1341,7 @@ struct ChatView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.top, geo.safeAreaInsets.top + 6)
+                .padding(.top, windowTopInset(geo) + 8)
                 .zIndex(6)
 
                 // 底部：输入框 + 透明 dock，整体随键盘丝滑上移
@@ -1412,6 +1455,7 @@ struct ChatView: View {
 
     private func applyKeyboard(target: CGFloat, note: Notification) {
         guard abs(target - lastKbTarget) > 0.5 else { return }
+        if target > 10 && kbHeight < 10 { wasAtBottomBeforeKeyboard = atBottom }
         lastKbTarget = target
         var dur = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey]
                    as? NSNumber)?.doubleValue ?? 0.25
@@ -1497,7 +1541,7 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text(tab.rawValue)
                     .font(.system(size: 30, weight: .bold))
-                    .padding(.top, geo.safeAreaInsets.top + 54)
+                    .padding(.top, windowTopInset(geo) + 54)
                 if tab == .spaces {
                     if chat.spaces.isEmpty {
                         emptyState(icon: "square.grid.2x2",
@@ -1539,7 +1583,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 14) {
-                    Color.clear.frame(height: geo.safeAreaInsets.top + 188)
+                    Color.clear.frame(height: windowTopInset(geo) + 196)
                     ForEach(Array(chat.messages.enumerated()), id: \.element.id) { i, m in
                         if let label = timeLabel(at: i) {
                             Text(label)
@@ -1570,7 +1614,8 @@ struct ChatView: View {
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await chat.loadEarlier() }
             .onPreferenceChange(BottomMarkerKey.self) { y in
-                atBottom = y < geo.size.height - kbHeight + 220
+                // 贴底判定按输入框上方可见底边，不再宽松误判
+                atBottom = y <= geo.size.height - kbHeight - 84 + 90
             }
             .onChange(of: chat.messages.count) { _ in
                 if atBottom {
@@ -1581,10 +1626,16 @@ struct ChatView: View {
                 if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: kbHeight) { _ in
-                guard atBottom else { return }
-                proxy.scrollTo("bottom", anchor: .bottom)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                    withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                // 键盘打开前贴底才跟随：底部留白动画期间分段同步滚底，
+                // 记录跟着输入框一起弹起来；上滑看历史不强抢。
+                guard wasAtBottomBeforeKeyboard else { return }
+                for delay in [0.0, 0.12, 0.26, 0.42] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0,
+                                                   duration: 0.25)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .scrollChatToBottom)) { _ in
@@ -1904,6 +1955,32 @@ struct SettingsView: View {
 }
 
 // MARK: - 消息行（气泡 / Markdown / 选项按钮 / 文件图片卡片）
+/// AI 思考占位：三圆点依次缩放/透明度真动画，首个增量到达即被正文替换。
+struct TypingDots: View {
+    @State private var phase = 0
+    @State private var timer: Timer? = nil
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<3, id: \.self) { i in
+                Circle().fill(Color.secondary)
+                    .frame(width: 8, height: 8)
+                    .scaleEffect(phase == i ? 1.35 : 0.8)
+                    .opacity(phase == i ? 1 : 0.35)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Color(.secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 18))
+        .onAppear {
+            timer?.invalidate()
+            timer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: true) { _ in
+                withAnimation(.easeInOut(duration: 0.24)) { phase = (phase + 1) % 3 }
+            }
+        }
+        .onDisappear { timer?.invalidate(); timer = nil }
+    }
+}
+
 struct MessageRow: View {
     let message: ChatMessage
     @ObservedObject var chat: ChatModel
@@ -1919,8 +1996,12 @@ struct MessageRow: View {
                         .frame(maxWidth: 220)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
-                ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
-                    segmentView(seg)
+                if !message.mine && message.text == "…" {
+                    TypingDots()
+                } else {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
+                        segmentView(seg)
+                    }
                 }
                 if message.failed {
                     Button { chat.retry(message) } label: {
@@ -2000,7 +2081,26 @@ struct MessageRow: View {
                 rest = ""
             }
         }
-        return out
+        // UI 层去重：同一图不同表示只渲染一次；候选卡图不重复进附件
+        var candKeys = Set<String>()
+        for seg in out {
+            if case .imageOptions(let cands) = seg {
+                for c in cands { candKeys.insert(MuseProtocolClient.canonicalMediaKey(c.source)) }
+            }
+        }
+        var seenMedia = Set<String>()
+        return out.filter { seg in
+            let src: String?
+            switch seg {
+            case .media(_, _, let s): src = s
+            case .image(_, let s): src = s
+            default: src = nil
+            }
+            guard let src else { return true }
+            let key = MuseProtocolClient.canonicalMediaKey(src)
+            if candKeys.contains(key) { return false }
+            return seenMedia.insert(key).inserted
+        }
     }
 
     private func textSegments(_ raw: String) -> [Segment] {
