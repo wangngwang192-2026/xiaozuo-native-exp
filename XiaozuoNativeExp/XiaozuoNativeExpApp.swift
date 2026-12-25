@@ -213,7 +213,7 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
                                        video: /^https?:/i.test(src), cached: true});
               }
               // 直链可播视频优先：原生播放器无缝循环，最顺滑
-              if (httpSrc && /\.(mp4|mov|m4v)([?#]|$)/i.test(httpSrc)) {
+              if (httpSrc && /\\.(mp4|mov|m4v)([?#]|$)/i.test(httpSrc)) {
                 const d = (isFinite(el.duration) && el.duration > 0.5) ? el.duration : 5;
                 return JSON.stringify({name, frames: [], url: httpSrc, animated: true,
                                        video: true, loop: d});
