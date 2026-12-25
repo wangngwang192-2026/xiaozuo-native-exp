@@ -178,23 +178,23 @@ final class MuseProtocolClient {
 
     func authCheck() async throws {
         if cookieHeader.trimmingCharacters(in: .whitespaces).isEmpty {
-            throw MuseProtoError.needsAuth("还没登录：先在网页版对话框登录小号，再开原生开关")
+            throw MuseProtoError.needsAuth("还没登录：请先登录")
         }
         let (status, data) = try await postJSON("/api/auth/check", [:], timeout: 15)
         if status == 401 {
-            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))）。网页版若能正常聊，多半是 Cookie 没带上，截图发小左")
+            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))）。请重新登录")
         }
         if status == 403 {
             if Self.looksLikeWAF(data) {
-                throw MuseProtoError.fallback("鉴权被风控拦截（\(diag(status))），已回退网页版；检查代理出口是否固定")
+                throw MuseProtoError.fallback("鉴权被风控拦截（\(diag(status))），请稍后重试")
             }
-            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))），回网页版确认登录后重试")
+            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))），请重新登录")
         }
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            (obj["ok"] as? Bool) == true {
             return
         }
-        throw MuseProtoError.needsAuth("会话未登录（\(diag(status))）：先在网页版对话框登录小号")
+        throw MuseProtoError.needsAuth("会话未登录（\(diag(status))）：请先登录")
     }
 
     private struct Creds {
@@ -227,7 +227,7 @@ final class MuseProtocolClient {
                         timeout: min(stepRemain, 15))
                     netErrs = 0
                     if status == 401 || status == 403 {
-                        throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))），回网页版确认登录后重试")
+                        throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))），请重新登录")
                     }
                     guard (200..<300).contains(status),
                           let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -263,27 +263,27 @@ final class MuseProtocolClient {
 
         guard let lease = leased else {
             if let fatalStatus {
-                throw MuseProtoError.fallback("VM 状态异常（\(fatalStatus)），已回退网页版")
+                throw MuseProtoError.fallback("VM 状态异常（\(fatalStatus)）")
             }
-            throw MuseProtoError.fallback(lastErr.map { "租 VM 失败：\($0)，已回退网页版" }
-                                          ?? "VM 暂未分配，已回退网页版，稍后再试")
+            throw MuseProtoError.fallback(lastErr.map { "租 VM 失败：\($0)" }
+                                          ?? "VM 暂未分配，稍后再试")
         }
 
         let (tokStatus, tokData) = try await postJSON(
             "/api/hatch/token",
             ["vmAddress": lease.gateway, "vmName": lease.vmName], timeout: 30)
-        if tokStatus == 401 { throw MuseProtoError.needsAuth("鉴权未通过（\(diag(tokStatus))），回网页版确认登录后重试") }
+        if tokStatus == 401 { throw MuseProtoError.needsAuth("鉴权未通过（\(diag(tokStatus))），请重新登录") }
         if tokStatus == 403 {
             if Self.looksLikeWAF(tokData) {
-                throw MuseProtoError.fallback("获取 token 触发风控（403），已回退网页版")
+                throw MuseProtoError.fallback("获取 token 触发风控（403）")
             }
-            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(tokStatus))），回网页版确认登录后重试")
+            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(tokStatus))），请重新登录")
         }
         guard (200..<300).contains(tokStatus),
               let tok = try? JSONSerialization.jsonObject(with: tokData) as? [String: Any],
               let authToken = tok["token"] as? String, !authToken.isEmpty
         else {
-            throw MuseProtoError.fallback("获取 gateway token 失败（HTTP \(tokStatus)），已回退网页版")
+            throw MuseProtoError.fallback("获取 gateway token 失败（HTTP \(tokStatus)）")
         }
 
         var notary = tok["notary_token"] as? String
@@ -295,7 +295,7 @@ final class MuseProtocolClient {
             }
         }
         if let notary, notary.hasPrefix("delegation.") {
-            throw MuseProtoError.cvm("这个账号是机密 VM（CVM），原生协议不可用，已回退网页版")
+            throw MuseProtoError.cvm("这个账号是机密 VM（CVM），原生协议不可用")
         }
         return Creds(vmId: lease.vmId, gatewayUrl: lease.gateway,
                      authToken: authToken, notaryToken: notary)
@@ -334,7 +334,7 @@ final class MuseProtocolClient {
                 lastError = error
             }
         }
-        throw lastError ?? MuseProtoError.fallback("Noise 连接失败，已回退网页版")
+        throw lastError ?? MuseProtoError.fallback("Noise 连接失败")
     }
 
     private func connectOnce(_ creds: Creds) async throws {
@@ -374,7 +374,7 @@ final class MuseProtocolClient {
             let msg2 = try await receiveData(task, timeout: 15)
             let payload = try initiator.readMessage2(msg2)
             if payload.range(of: Data("confidential".utf8)) != nil {
-                throw MuseProtoError.cvm("这个账号是机密 VM（CVM），原生协议不可用，已回退网页版")
+                throw MuseProtoError.cvm("这个账号是机密 VM（CVM），原生协议不可用")
             }
             let (msg3, trans) = try initiator.writeMessage3()
             try await task.send(.data(msg3))
@@ -393,7 +393,7 @@ final class MuseProtocolClient {
             var diag = "目标 \(diagTarget)，错误码 \(ns.domain) \(ns.code)"
             if let httpStatus { diag += "，HTTP \(httpStatus)" }
             throw MuseProtoError.fallback(
-                "Noise 连接失败：\(error.localizedDescription)（\(diag)），已回退网页版")
+                "Noise 连接失败：\(error.localizedDescription)（\(diag)）")
         }
     }
 
@@ -441,7 +441,7 @@ final class MuseProtocolClient {
     // MARK: 帧收发
 
     private func sendRequest(streamId: UInt64, verb: String, path: String,
-                             body: Data) throws {
+                             body: Data, service: UInt64 = 0) throws {
         guard let ws, var trans = transport else {
             throw MuseProtoError.fallback("原生连接未建立")
         }
@@ -460,7 +460,8 @@ final class MuseProtocolClient {
         var serviceFrame = PbWriter()
         serviceFrame.uint(1, streamId)
         serviceFrame.bytes(2, app.data)
-        var serviceReq = PbWriter() // service=0(daemon) 为默认值省略，与上游一致
+        var serviceReq = PbWriter()
+        if service != 0 { serviceReq.uint(1, service) } // 1=sentinel 审批服务
         serviceReq.bytes(2, serviceFrame.data)
         let payload = serviceReq.data
 
@@ -636,7 +637,7 @@ final class MuseProtocolClient {
     }
 
     func unary(verb: String, path: String, body: Data = Data(),
-               timeout: TimeInterval = 15) async throws -> (Int, Data) {
+               timeout: TimeInterval = 15, service: UInt64 = 0) async throws -> (Int, Data) {
         let streamId: UInt64 = queue.sync {
             let id = nextStreamId
             nextStreamId += 1
@@ -668,7 +669,7 @@ final class MuseProtocolClient {
                     }
                 }
                 do {
-                    try self.sendRequest(streamId: streamId, verb: verb, path: path, body: body)
+                    try self.sendRequest(streamId: streamId, verb: verb, path: path, body: body, service: service)
                 } catch {
                     timer.cancel()
                     self.unaryHandlers.removeValue(forKey: streamId)
@@ -680,8 +681,8 @@ final class MuseProtocolClient {
     }
 
     private func unaryJSON(verb: String, path: String, body: Data = Data(),
-                           timeout: TimeInterval = 15) async throws -> (Int, Any) {
-        let (status, data) = try await unary(verb: verb, path: path, body: body, timeout: timeout)
+                           timeout: TimeInterval = 15, service: UInt64 = 0) async throws -> (Int, Any) {
+        let (status, data) = try await unary(verb: verb, path: path, body: body, timeout: timeout, service: service)
         if data.isEmpty { return (status, NSNull()) }
         let obj = (try? JSONSerialization.jsonObject(with: data))
             ?? String(decoding: data, as: UTF8.self)
@@ -849,6 +850,7 @@ final class MuseProtocolClient {
                     < (($1["seq"] as? NSNumber)?.intValue ?? Int.max)
             }
         }
+        let widgets = Self.collectWidgets(entries)
         var out: [MuseHistoryMessage] = []
         var seen = Set<String>()
         for entry in entries {
@@ -858,7 +860,8 @@ final class MuseProtocolClient {
             let payload = entry["payload"] as? [String: Any]
             let lane = (entry["stream_lane"] as? String) ?? (payload?["stream_lane"] as? String)
             if lane == "subagent" { continue }
-            guard let text = Self.entryText(entry) else { continue }
+            guard let rawText = Self.entryText(entry) else { continue }
+            let text = Self.applyWidgets(rawText, widgets)
             let mid = (entry["message_id"] as? String) ?? (entry["id"] as? String)
                 ?? UUID().uuidString
             if seen.contains(mid) { continue }
@@ -899,6 +902,7 @@ final class MuseProtocolClient {
 
     /// 发一句话，流式回调累计文本；返回最终文本。失败抛错，调用方回退网页。
     func sendChat(text: String, sessionId: String?,
+                  imageJPEG: Data? = nil,
                   onDelta: @escaping (String) -> Void,
                   onStatus: @escaping (String) -> Void) async throws -> String {
         // 基线：发送前已有助手文本集合，超时兜底时靠历史找新回复
@@ -908,8 +912,15 @@ final class MuseProtocolClient {
         try await subscribe(sessionId: sessionId)
 
         let nodeId = UUID().uuidString.lowercased()
+        var items: [[String: Any]] = [["type": "text", "text": text]]
+        if let imageJPEG {
+            // 上游同款：图片内联 data_base64（protocol_muse.rs upload_muse_attachments）
+            items.append(["type": "image", "mime_type": "image/jpeg",
+                          "data_base64": imageJPEG.base64EncodedString(),
+                          "filename": "photo.jpg"])
+        }
         var chatObj: [String: Any] = [
-            "items": [["type": "text", "text": text]],
+            "items": items,
             "node_id": nodeId,
             "capabilities": ["delta_stream"],
         ]
@@ -925,6 +936,7 @@ final class MuseProtocolClient {
             let once = ResumeOnce()
             var reply = ""
             var bubble = ""
+            var widgets: [String: [String]] = [:]
             var sawDone = false
             var settleTimer: DispatchWorkItem? = nil
 
@@ -942,7 +954,7 @@ final class MuseProtocolClient {
                 settleTimer?.cancel()
                 let item = DispatchWorkItem {
                     if sawDone || !reply.isEmpty {
-                        finish(.success(reply))
+                        finish(.success(Self.applyWidgets(reply, widgets)))
                     }
                 }
                 settleTimer = item
@@ -951,6 +963,7 @@ final class MuseProtocolClient {
 
             queue.async {
                 self.chatEventHandler = { ev in
+                    for (k, v) in Self.collectWidgets([ev]) { widgets[k] = v }
                     let name = ((ev["event"] as? String)
                                 ?? (ev["event_name"] as? String) ?? "").lowercased()
                     let payload = ev["payload"] as? [String: Any]
@@ -968,7 +981,7 @@ final class MuseProtocolClient {
                         if reply.isEmpty {
                             finish(.failure(MuseProtoError.fallback(reason)))
                         } else {
-                            finish(.success(reply))
+                            finish(.success(Self.applyWidgets(reply, widgets)))
                         }
                     case "delta.message_start":
                         bubble = ""
@@ -988,7 +1001,7 @@ final class MuseProtocolClient {
                         }
                         reply += chunk
                         bubble += chunk
-                        onDelta(reply)
+                        onDelta(Self.applyWidgets(reply, widgets))
                         settleTimer?.cancel()
                     case "delta.message_done", "message.assistant":
                         let finalText = Self.extractText(ev["display_text"])
@@ -996,7 +1009,7 @@ final class MuseProtocolClient {
                             ?? Self.extractText(payload?["content"])
                         if let finalText, finalText.count > reply.count {
                             reply = finalText
-                            onDelta(reply)
+                            onDelta(Self.applyWidgets(reply, widgets))
                         }
                         sawDone = true
                         scheduleSettle()
@@ -1022,7 +1035,7 @@ final class MuseProtocolClient {
                 if reply.isEmpty {
                     finish(.failure(MuseProtoError.fallback("等回复超时")))
                 } else {
-                    finish(.success(reply))
+                    finish(.success(Self.applyWidgets(reply, widgets)))
                 }
             }
         }
@@ -1036,6 +1049,140 @@ final class MuseProtocolClient {
             onDelta(fresh.text)
             return fresh.text
         }
-        throw MuseProtoError.fallback("没收到回复文本，已回退网页版查看")
+        throw MuseProtoError.fallback("没收到回复文本查看")
     }
+
+    // MARK: 选项 widget（上游 protocol_muse.rs parse_muse_widget_entry 同款思路）
+    /// 从历史/流式事件里递归收集 widget_id -> 选项文案。
+    static func collectWidgets(_ roots: [Any]) -> [String: [String]] {
+        var out: [String: [String]] = [:]
+        func scan(_ v: Any, depth: Int) {
+            if depth > 8 { return }
+            if let d = v as? [String: Any] {
+                let payload = d["payload"] as? [String: Any]
+                let wid = (d["widget_id"] as? String) ?? (payload?["widget_id"] as? String)
+                if let wid {
+                    var dataVal: Any = payload?["data"] ?? d["data"] ?? NSNull()
+                    if let str = dataVal as? String,
+                       let obj = try? JSONSerialization.jsonObject(with: Data(str.utf8)) {
+                        dataVal = obj
+                    }
+                    let dd = dataVal as? [String: Any]
+                    let kind = ((payload?["kind"] as? String) ?? (d["kind"] as? String)
+                                ?? (dd?["kind"] as? String) ?? "").lowercased()
+                    if ["option","options","choice","choices","quick_reply","quick_replies"].contains(kind),
+                       let arr = (dd?["options"] as? [Any]) ?? (dd?["choices"] as? [Any])
+                                 ?? (dd?["buttons"] as? [Any]) ?? (dd?["items"] as? [Any]) {
+                        var opts: [String] = []
+                        for item in arr {
+                            let label = (item as? String)
+                                ?? ((item as? [String: Any])?["label"] as? String)
+                                ?? ((item as? [String: Any])?["text"] as? String)
+                                ?? ((item as? [String: Any])?["title"] as? String)
+                                ?? ((item as? [String: Any])?["value"] as? String)
+                            if let label {
+                                let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !clean.isEmpty && !opts.contains(clean) { opts.append(clean) }
+                            }
+                        }
+                        if !opts.isEmpty { out[wid] = opts }
+                    }
+                }
+                for (_, val) in d { scan(val, depth: depth + 1) }
+            } else if let arr = v as? [Any] {
+                for item in arr { scan(item, depth: depth + 1) }
+            }
+        }
+        for r in roots { scan(r, depth: 0) }
+        return out
+    }
+
+    /// 把 [[hatch_widget:id]] 换成 [[muse_options]] 块供 UI 渲染按钮；解析不到就删掉标记。
+    static func applyWidgets(_ text: String, _ widgets: [String: [String]]) -> String {
+        guard text.contains("[[hatch_widget:") else { return text }
+        var out = text
+        while let start = out.range(of: "[[hatch_widget:"),
+              let end = out.range(of: "]]", range: start.upperBound..<out.endIndex) {
+            let wid = String(out[start.upperBound..<end.lowerBound])
+            let replacement: String
+            if let opts = widgets[wid], !opts.isEmpty {
+                replacement = "\n[[muse_options]]\n"
+                    + opts.map { "- \($0)" }.joined(separator: "\n")
+                    + "\n[[/muse_options]]\n"
+            } else {
+                replacement = ""
+            }
+            out.replaceSubrange(start.lowerBound..<end.upperBound, with: replacement)
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: 审批（sentinel 服务，上游 fetch_all_pending_approvals / decide_approval_wire）
+    func pendingApprovals() async -> [MuseApproval] {
+        guard let (status, val) = try? await unaryJSON(verb: "GET", path: "/approvals",
+                                                       timeout: 8, service: 1),
+              (200..<300).contains(status) else { return [] }
+        var items: [[String: Any]] = []
+        func collect(_ v: Any) {
+            if let d = v as? [String: Any] {
+                for key in ["pending_approvals","approvals","task_approvals","actions","items"] {
+                    if let arr = d[key] as? [[String: Any]] { items.append(contentsOf: arr) }
+                }
+                if let data = d["data"] { collect(data) }
+                if let result = d["result"] { collect(result) }
+            } else if let arr = v as? [[String: Any]] {
+                items.append(contentsOf: arr)
+            }
+        }
+        collect(val)
+        var seen = Set<String>()
+        return items.compactMap { raw in
+            let item = (raw["approval"] as? [String: Any]) ?? raw
+            let st = ((item["status"] as? String) ?? "pending").lowercased()
+            if ["approved","denied","resolved","expired","cancelled","canceled"].contains(st) {
+                return nil
+            }
+            guard let aid = (item["approval_id"] as? String) ?? (item["approvalId"] as? String)
+                    ?? (item["id"] as? String) ?? (item["request_id"] as? String),
+                  !aid.isEmpty, seen.insert(aid).inserted else { return nil }
+            let title = (item["title"] as? String) ?? (item["summary"] as? String)
+                ?? (item["description"] as? String) ?? "需要你的确认"
+            let detail = (item["detail"] as? String) ?? (item["command"] as? String)
+                ?? (item["destination"] as? String) ?? (item["url"] as? String) ?? ""
+            return MuseApproval(id: aid, title: title, detail: detail)
+        }
+    }
+
+    func decideApproval(id: String, allow: Bool) async throws {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "approval_id": id,
+            "decision": allow ? "allow_once" : "deny",
+            "notification_channel": "ui",
+        ])
+        let enc = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let (status, _) = try await unaryJSON(verb: "POST",
+                                              path: "/approvals/\(enc)/decide",
+                                              body: body, timeout: 15, service: 1)
+        guard (200..<300).contains(status) || status == 409 else {
+            throw MuseProtoError.fallback("操作失败，请重试")
+        }
+    }
+
+    /// 拉工作区文件原始字节（图片/文件卡片预览），路径形如 workspace/...。
+    func fetchRaw(relPath: String) async throws -> Data {
+        let enc = relPath.split(separator: "/").map {
+            String($0).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0)
+        }.joined(separator: "/")
+        let (status, data) = try await unary(verb: "GET", path: "/fs/raw/\(enc)", timeout: 20)
+        guard (200..<300).contains(status) else {
+            throw MuseProtoError.fallback("文件拉取失败")
+        }
+        return data
+    }
+}
+
+struct MuseApproval: Identifiable {
+    let id: String
+    var title: String
+    var detail: String
 }
