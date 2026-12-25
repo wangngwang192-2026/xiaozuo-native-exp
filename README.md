@@ -1,3 +1,12 @@
+# 小左实验版 v0.4.0 · 界面层推翻重写（2026-12-26）
+
+协议核心保留（`MuseProtocol.swift`/`NoiseXX.swift` 未动：登录凭据、加密通道、
+心跳不判死、流式接收、会话/历史、媒体去重）。界面层拆分重写：
+`State/`（WebSession 登录态与头像探针、AvatarStore、Dictation、ChatModel）、
+`Views/`（ChatView、LoginView、AvatarView、MessageRow/MessageSegments、
+MediaViews、SettingsView、MarkdownText、GlassStyle）。
+旧 2667 行巨型文件已删至 34 行入口。以下为历史记录。
+
 # 小左实验版（XiaozuoNativeExp）v0.2.2 · 原生协议 + TLS 修复
 
 独立实验工程，不覆盖主力「小左窗口」：bundle id `com.xiaozuo.nativeexp`，显示名「小左实验版」。
