@@ -1,10 +1,19 @@
-// 小左实验版 (XiaozuoNativeExp) v0.2.0
+// 小左实验版 (XiaozuoNativeExp) v0.2.1
 // 分屏（上浏览器/下对话框）+ 台前调度式侧边窗口 + 大头像状态机
 // + 浏览器指令队列执行器 + 原生协议直连（纯 Swift Noise_XX，失败自动回退网页）
 // 不含额度、不含视频窗口。独立 bundle id，不覆盖主力「小左窗口」。
 import SwiftUI
 import WebKit
 import UIKit
+
+/// 单账号共用容器：浏览器与聊天必须用同一个 WKWebsiteDataStore 实例，
+/// 否则两个 forIdentifier 实例之间 Cookie 可见性不一致，原生层会取不到登录态。
+enum SharedWeb {
+    static let store = WKWebsiteDataStore(
+        forIdentifier: UUID(uuidString: "E7A1B2C3-0000-4000-8000-000000000001")!)
+    /// 与上游 iOS 插件一致的 Safari UA；网页登录与原生请求用同一个，避免指纹不一致。
+    static let safariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
+}
 
 @main
 struct XiaozuoNativeExpApp: App {
@@ -27,7 +36,7 @@ final class AvatarStateMachine: ObservableObject {
 
 // MARK: - 窗口模型（台前调度）
 enum WindowKind: String, CaseIterable, Identifiable {
-    case split = "分屏"      // 上浏览器下对话框（默认前台）
+    case split = "分屏"      // 上浏览器下对话框（dock 手动点才开，默认不开）
     case browser = "浏览器"  // 浏览器独占
     case chat = "聊天"       // 对话框独占
     case files = "文件"      // 预留：协议 fs 浏览
@@ -65,9 +74,10 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate 
 
     override init() {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "E7A1B2C3-0000-4000-8000-000000000001")!)  // 单账号：与聊天共用同一隔离容器，只需登录一个账号
+        cfg.websiteDataStore = SharedWeb.store  // 单账号：与聊天共用同一隔离容器实例，只需登录一个账号
         cfg.allowsInlineMediaPlayback = true
         webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.customUserAgent = SharedWeb.safariUA
         super.init()
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -152,7 +162,7 @@ final class ChatModel: ObservableObject {
     @Published var selectedSessionId: String? = nil
     @Published var fallbackReason: String? = nil   // 回退网页时在网页上方明示原因
     var avatar: AvatarStateMachine? = nil
-    var cookieProvider: (() async -> String)? = nil
+    var cookieProvider: (() async -> (header: String, names: [String]))? = nil
     private var client: MuseProtocolClient? = nil
     private var sending = false
 
@@ -182,8 +192,8 @@ final class ChatModel: ObservableObject {
         guard !connecting else { return }
         connecting = true
         nativeStatus = "连接中…（验登录、租 VM、Noise 握手）"
-        let cookie = await cookieProvider?() ?? ""
-        let c = MuseProtocolClient(cookieHeader: cookie)
+        let snap = await cookieProvider?() ?? (header: "", names: [])
+        let c = MuseProtocolClient(cookieHeader: snap.header, cookieNames: snap.names)
         do {
             try await c.connect()
             client = c
@@ -284,24 +294,45 @@ final class ChatWebHolder {
     let webView: WKWebView
     init() {
         let cfg = WKWebViewConfiguration()
-        // 固定 UUID 隔离容器：实验版专用登录态，重启保留
-        let uuid = UUID(uuidString: "E7A1B2C3-0000-4000-8000-000000000001")!
-        cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: uuid)
+        // 与浏览器共用同一隔离容器实例：实验版专用登录态，重启保留，只登一个账号
+        cfg.websiteDataStore = SharedWeb.store
         cfg.allowsInlineMediaPlayback = true
         webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.customUserAgent = SharedWeb.safariUA
         webView.load(URLRequest(url: URL(string: "https://muse.ai")!))
     }
 
-    /// 从隔离容器取 muse.ai 的 Cookie 头（只进内存、只发 muse.ai，不写日志）。
-    func cookieHeader() async -> String {
-        let store = webView.configuration.websiteDataStore.httpCookieStore
-        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
-            store.getAllCookies { cont.resume(returning: $0) }
+    /// 从共用隔离容器取 muse.ai 的 Cookie 头（只进内存、只发 muse.ai，不写日志）。
+    /// 返回名字清单仅供失败横幅诊断（只名字不值）。
+    func cookieSnapshot() async -> (header: String, names: [String]) {
+        let store = SharedWeb.store.httpCookieStore
+        func fetch() async -> [HTTPCookie] {
+            await withCheckedContinuation { cont in
+                store.getAllCookies { cont.resume(returning: $0) }
+            }
         }
-        return cookies
-            .filter { $0.domain == "muse.ai" || $0.domain.hasSuffix(".muse.ai") }
-            .map { "\($0.name)=\($0.value)" }
-            .joined(separator: "; ")
+        var cookies = await fetch()
+        if cookies.isEmpty {
+            // 上游 iOS 插件同款：首次取空时等 0.25 秒重试（容器刚写入时可见性有延迟）
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            cookies = await fetch()
+        }
+        let now = Date()
+        var seen = Set<String>()
+        let picked = cookies
+            .filter { c in
+                let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                guard d == "muse.ai" || d.hasSuffix(".muse.ai") else { return false }
+                if let exp = c.expiresDate, exp <= now { return false }
+                return true
+            }
+            .sorted { $0.path.count > $1.path.count }   // 长路径优先，与上游拼接顺序一致
+            .filter { c in
+                let key = c.name + "|" + c.domain.lowercased() + "|" + c.path
+                return seen.insert(key).inserted
+            }
+        let header = picked.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        return (header, picked.map { $0.name })
     }
 }
 
@@ -312,7 +343,7 @@ struct ContentView: View {
     @StateObject private var chat = ChatModel()
     private let chatWeb = ChatWebHolder()
 
-    @State private var front: WindowKind = .split
+    @State private var front: WindowKind = .chat   // 默认单窗口：打开就是单个对话框，不要上下两个
     @State private var splitRatio: CGFloat = 0.55   // 浏览器占比
     @State private var fullscreen: WindowKind? = nil // .browser / .chat 全屏
     @State private var sideVisible = true
@@ -330,7 +361,7 @@ struct ContentView: View {
         .background(Color(.systemGroupedBackground))
         .onAppear {
             chat.avatar = avatar
-            chat.cookieProvider = { await chatWeb.cookieHeader() }
+            chat.cookieProvider = { await chatWeb.cookieSnapshot() }
         }
     }
 

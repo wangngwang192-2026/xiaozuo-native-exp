@@ -1,7 +1,7 @@
-# 小左实验版（XiaozuoNativeExp）v0.2.0 · 第二期原生协议接通
+# 小左实验版（XiaozuoNativeExp）v0.2.1 · 原生协议 + 首测修复
 
 独立实验工程，不覆盖主力「小左窗口」：bundle id `com.xiaozuo.nativeexp`，显示名「小左实验版」。
-形态：分屏 + 台前调度都要；不要额度、不要视频窗口。背景见 `~/workspace/native-protocol-research/REPORT.md`。
+形态：默认单窗口（打开就是单个对话框），分屏在 dock 手动点才开；台前调度侧窗保留；不要额度、不要视频窗口。背景见 `~/workspace/native-protocol-research/REPORT.md`。
 
 
 ## 单账号与专属图标（老板 2026-12-26 要求）
@@ -60,7 +60,7 @@
   头像状态机随输入/发送联动。
 - **一期形态保留**：上浏览器下对话框分屏可拖、左侧台前调度斜窗点跳前台、
   顶部大头像、底部 dock、浏览器指令队列执行器。无额度、无视频。
-- 版本 0.2.0（build 2）；`Info.plist` 保留 `CFBundleExecutable` 与
+- 版本 0.2.1（build 3）；`Info.plist` 保留 `CFBundleExecutable` 与
   `CFBundleInfoDictionaryVersion`（一期导入不了的坑，勿删）。
 
 ## 未实测项（实事求是，不声称已连通）
@@ -81,7 +81,7 @@
 
 前提：固定出口（别跳 IP）、只用小号、主号不试。
 
-1. 全能签导入新 `XiaozuoNativeExp-unsigned.ipa`（v0.2.0）→ 签名覆盖安装实验版
+1. 全能签导入新 `XiaozuoNativeExp-unsigned.ipa`（v0.2.1）→ 签名覆盖安装实验版
    （与主力版并存，不覆盖主力）。
 2. 打开「小左实验版」，下半区对话框保持网页版，先在网页里登录**小号**
    （登不上就停，先解决登录，别开原生开关）。
@@ -123,3 +123,12 @@ Codemagic 工作流 `ios-unsigned-exp`（mac_mini_m2，未签名 IPA），仓库
 - `project.yml` XcodeGen 工程（v0.2.0，bundle id 与主力版隔离）
 - `codemagic.yaml` 未签名 IPA 云编译配置
 - `NOTICE` 协议参考与许可说明；`rust-core/` 一期骨架（不参与构建）
+
+
+## 0.2.1 首测修复（2026-12-26）
+- 真机首测原生开关误报「登录已过期」：根因是 URLSession 默认自动处理 Cookie，
+  用空 storage 覆盖手动 Cookie 头，auth/check 实际没带登录态。已设
+  `httpShouldHandleCookies=false`；浏览器与聊天改用同一 WKWebsiteDataStore 实例
+  与同一 Safari UA；Cookie 提取加域名归一、去重、过期过滤、取空重试。
+- 失败横幅显示 HTTP 状态码与 Cookie 数量/名字（只名字不值）供截图定位。
+- 默认单窗口：打开就是单个对话框，浏览器点 dock 切单个窗口，分屏手动点才开。

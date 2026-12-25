@@ -114,6 +114,7 @@ final class MuseProtocolClient {
     private static let maxChunk = 60_000
 
     private let cookieHeader: String
+    private let cookieNames: [String]   // 仅诊断用（只名字不值）
     private var ws: URLSessionWebSocketTask? = nil
     private var transport: NoiseTransport? = nil
     private let queue = DispatchQueue(label: "xiaozuo.muse.proto")
@@ -125,7 +126,16 @@ final class MuseProtocolClient {
     private var chatEventHandler: (([String: Any]) -> Void)? = nil
     private(set) var connected = false
 
-    init(cookieHeader: String) { self.cookieHeader = cookieHeader }
+    init(cookieHeader: String, cookieNames: [String] = []) {
+        self.cookieHeader = cookieHeader
+        self.cookieNames = cookieNames
+    }
+
+    /// 失败诊断串：状态码 + Cookie 数量/名字（绝不含值），供横幅截图定位。
+    private func diag(_ status: Int) -> String {
+        let names = cookieNames.isEmpty ? "无" : cookieNames.joined(separator: ",")
+        return "HTTP \(status)，Cookie \(cookieNames.count) 个[\(names)]"
+    }
 
     // MARK: HTTPS 引导
 
@@ -134,14 +144,19 @@ final class MuseProtocolClient {
         var req = URLRequest(url: URL(string: Self.origin + path)!)
         req.httpMethod = "POST"
         req.timeoutInterval = timeout
+        // 关键：关掉 URLSession 自动 Cookie 处理，否则它会用空 storage 覆盖手动 Cookie 头，
+        // 服务端收到无登录态请求直接 401（真机首测「登录已过期」根因）。
+        req.httpShouldHandleCookies = false
         req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         req.setValue(Self.origin, forHTTPHeaderField: "Origin")
         req.setValue(Self.origin + "/", forHTTPHeaderField: "Referer")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        // 与 iOS 设备信号一致的 UA（上游伪装 macOS Chrome，在 iOS 上是指纹不一致点，故不用）
-        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-                     forHTTPHeaderField: "User-Agent")
+        // 与网页登录同一个 Safari UA（SharedWeb.safariUA），指纹一致
+        req.setValue(SharedWeb.safariUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("same-origin", forHTTPHeaderField: "Sec-Fetch-Site")
+        req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+        req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpCookieStorage = nil
@@ -165,18 +180,20 @@ final class MuseProtocolClient {
             throw MuseProtoError.needsAuth("还没登录：先在网页版对话框登录小号，再开原生开关")
         }
         let (status, data) = try await postJSON("/api/auth/check", [:], timeout: 15)
-        if status == 401 { throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录") }
+        if status == 401 {
+            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))）。网页版若能正常聊，多半是 Cookie 没带上，截图发小左")
+        }
         if status == 403 {
             if Self.looksLikeWAF(data) {
-                throw MuseProtoError.fallback("鉴权被风控拦截（403），已回退网页版；检查代理出口是否固定")
+                throw MuseProtoError.fallback("鉴权被风控拦截（\(diag(status))），已回退网页版；检查代理出口是否固定")
             }
-            throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录")
+            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))），回网页版确认登录后重试")
         }
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            (obj["ok"] as? Bool) == true {
             return
         }
-        throw MuseProtoError.needsAuth("会话未登录：先在网页版对话框登录小号")
+        throw MuseProtoError.needsAuth("会话未登录（\(diag(status))）：先在网页版对话框登录小号")
     }
 
     private struct Creds {
@@ -209,7 +226,7 @@ final class MuseProtocolClient {
                         timeout: min(stepRemain, 15))
                     netErrs = 0
                     if status == 401 || status == 403 {
-                        throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录")
+                        throw MuseProtoError.needsAuth("鉴权未通过（\(diag(status))），回网页版确认登录后重试")
                     }
                     guard (200..<300).contains(status),
                           let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -254,12 +271,12 @@ final class MuseProtocolClient {
         let (tokStatus, tokData) = try await postJSON(
             "/api/hatch/token",
             ["vmAddress": lease.gateway, "vmName": lease.vmName], timeout: 30)
-        if tokStatus == 401 { throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录") }
+        if tokStatus == 401 { throw MuseProtoError.needsAuth("鉴权未通过（\(diag(tokStatus))），回网页版确认登录后重试") }
         if tokStatus == 403 {
             if Self.looksLikeWAF(tokData) {
                 throw MuseProtoError.fallback("获取 token 触发风控（403），已回退网页版")
             }
-            throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录")
+            throw MuseProtoError.needsAuth("鉴权未通过（\(diag(tokStatus))），回网页版确认登录后重试")
         }
         guard (200..<300).contains(tokStatus),
               let tok = try? JSONSerialization.jsonObject(with: tokData) as? [String: Any],
