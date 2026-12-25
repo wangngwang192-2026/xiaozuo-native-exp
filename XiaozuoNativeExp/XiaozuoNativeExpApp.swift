@@ -89,9 +89,9 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
         const cleanName = (v) => {
           if (typeof v !== 'string') return '';
           let t = v.replace(/\\\\+u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-                   .replace(/\\"/g, '"').replace(/\s+/g, ' ').trim();
+                   .replace(/\\"/g, '"').replace(/\\s+/g, ' ').trim();
           if (t.length < 1 || t.length > 40) return '';
-          if (badName.test(t) || t.includes('@') || /^https?:\/\//i.test(t) || /^\d+$/.test(t)) return '';
+          if (badName.test(t) || t.includes('@') || /^https?:\\/\\//i.test(t) || /^\\d+$/.test(t)) return '';
           return t;
         };
         try {
@@ -121,7 +121,7 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
           }
           // 2) identity/persona/agent 对象里的 name
           if (!name) {
-            const re2 = /\\?"(?:identity|persona|agent|muse|assistant)\\?"\s*:\s*\{[^{}]{0,300}?\\?"name\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,60})\\?"/g;
+            const re2 = /\\?"(?:identity|persona|agent|muse|assistant)\\?"\\s*:\\s*\\{[^{}]{0,300}?\\?"name\\?"\\s*:\\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,60})\\?"/g;
             for (const t of chunks) {
               let m; re2.lastIndex = 0;
               while ((m = re2.exec(t)) !== null) {
