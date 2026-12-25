@@ -1,0 +1,37 @@
+name: Build unsigned IPA (free macOS runner)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build unsigned
+        run: |
+          xcodebuild build \
+            -project XiaozuoNativeExp.xcodeproj \
+            -scheme XiaozuoNativeExp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/XiaozuoNativeExp.app Payload/
+          zip -qry XiaozuoNativeExp-unsigned.ipa Payload
+          ls -lh XiaozuoNativeExp-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XiaozuoNativeExp-unsigned-ipa
+          path: XiaozuoNativeExp-unsigned.ipa
