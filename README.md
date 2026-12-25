@@ -1,4 +1,4 @@
-# 小左实验版（XiaozuoNativeExp）v0.2.1 · 原生协议 + 首测修复
+# 小左实验版（XiaozuoNativeExp）v0.2.2 · 原生协议 + TLS 修复
 
 独立实验工程，不覆盖主力「小左窗口」：bundle id `com.xiaozuo.nativeexp`，显示名「小左实验版」。
 形态：默认单窗口（打开就是单个对话框），分屏在 dock 手动点才开；台前调度侧窗保留；不要额度、不要视频窗口。背景见 `~/workspace/native-protocol-research/REPORT.md`。
@@ -132,3 +132,12 @@ Codemagic 工作流 `ios-unsigned-exp`（mac_mini_m2，未签名 IPA），仓库
   与同一 Safari UA；Cookie 提取加域名归一、去重、过期过滤、取空重试。
 - 失败横幅显示 HTTP 状态码与 Cookie 数量/名字（只名字不值）供截图定位。
 - 默认单窗口：打开就是单个对话框，浏览器点 dock 切单个窗口，分屏手动点才开。
+
+## 0.2.2 TLS 修复（2026-12-26）
+
+0.2.1 真机：auth/check 已过，Noise 连接报 TLS error。根因：连了 lease-vm
+返回的每 VM 子域名 `wss://<vm>.metaaivm.com/`，其证书与主机名不匹配。
+BotArk/muse2api 均固定连 `wss://hatch.metaaivm.com/v1/noise`，gatewayUrl
+只作 token 的 vmAddress；叠号重试也回落固定地址。0.2.2 改固定网关、
+WS 握手带 Origin+登录同款 UA、失败刷新凭据重试一次，横幅诊断含
+目标 host/路径/错误码/HTTP 状态（不含 token）。

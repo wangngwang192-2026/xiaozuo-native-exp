@@ -116,6 +116,7 @@ final class MuseProtocolClient {
     private let cookieHeader: String
     private let cookieNames: [String]   // 仅诊断用（只名字不值）
     private var ws: URLSessionWebSocketTask? = nil
+    private var wsSession: URLSession? = nil  // 保活：session 被释放会取消 task
     private var transport: NoiseTransport? = nil
     private let queue = DispatchQueue(label: "xiaozuo.muse.proto")
     private var nextStreamId: UInt64 = 2
@@ -300,27 +301,12 @@ final class MuseProtocolClient {
                      authToken: authToken, notaryToken: notary)
     }
 
+    /// Noise WS 固定连 hatch.metaaivm.com（BotArk/muse2api 均如此；叠号重试也回落此地址）。
+    /// lease-vm 的 gatewayUrl 是 wss://<vm>.metaaivm.com/ 形式的每 VM 子域名，
+    /// 只作 token 接口的 vmAddress 与 vmId 来源，不能直接连：其 TLS 证书与主机名
+    /// 不匹配，真机报 "A TLS error caused the secure connection to fail"（0.2.1 首测）。
     private static func resolveWsURL(_ gateway: String) -> URL {
-        let t = gateway.trimmingCharacters(in: .whitespaces)
-        var normalized = ""
-        if t.hasPrefix("wss://") || t.hasPrefix("ws://") {
-            normalized = t
-        } else if t.hasPrefix("https://") {
-            normalized = "wss://" + String(t.dropFirst(8))
-        } else if t.hasPrefix("http://") {
-            normalized = "ws://" + String(t.dropFirst(7))
-        } else if t.contains(".") {
-            normalized = "wss://" + t
-        }
-        if var comps = URLComponents(string: normalized),
-           let host = comps.host?.lowercased(),
-           host == "hatch.metaaivm.com" || host.hasSuffix(".metaaivm.com")
-            || host.hasSuffix(".muse.ai") || host.hasSuffix(".meta.ai") {
-            let path = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
-            if path.isEmpty || !path.hasSuffix("/v1/noise") { comps.path = "/v1/noise" }
-            comps.query = nil
-            if let u = comps.url { return u }
-        }
+        _ = gateway
         return URL(string: defaultGateway)!
     }
 
@@ -328,7 +314,30 @@ final class MuseProtocolClient {
 
     func connect() async throws {
         try await authCheck()
-        let creds = try await fetchCreds()
+        var lastError: Error? = nil
+        // 两次尝试：失败后重新租 VM 换新 token 再连（与叠号重试刷新凭据一致）
+        for attempt in 0..<2 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+            }
+            do {
+                let creds = try await fetchCreds()
+                try await connectOnce(creds)
+                connected = true
+                if let task = ws { receiveLoop(task) }
+                return
+            } catch let e as MuseProtoError {
+                if e.isCVM { throw e }
+                if case .needsAuth = e { throw e }
+                lastError = e
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError ?? MuseProtoError.fallback("Noise 连接失败，已回退网页版")
+    }
+
+    private func connectOnce(_ creds: Creds) async throws {
         var comps = URLComponents(url: Self.resolveWsURL(creds.gatewayUrl),
                                   resolvingAgainstBaseURL: false)!
         var items = [
@@ -341,8 +350,21 @@ final class MuseProtocolClient {
         items.append(URLQueryItem(name: "app_id", value: "hatch-web"))
         items.append(URLQueryItem(name: "request_id", value: UUID().uuidString.lowercased()))
         comps.queryItems = items
+        let url = comps.url!
+        let diagTarget = "\(url.host ?? "?")\(url.path)"
 
-        let task = URLSession.shared.webSocketTask(with: comps.url!)
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.httpShouldHandleCookies = false
+        // BotArk/muse2api 的 WS 握手都带 Origin + 与登录一致的 UA
+        req.setValue(Self.origin, forHTTPHeaderField: "Origin")
+        req.setValue(SharedWeb.safariUA, forHTTPHeaderField: "User-Agent")
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        let session = URLSession(configuration: cfg)
+        let task = session.webSocketTask(with: req)
+        wsSession = session
         ws = task
         task.resume()
 
@@ -359,19 +381,28 @@ final class MuseProtocolClient {
             transport = trans
         } catch let e as MuseProtoError {
             task.cancel(with: .goingAway, reason: nil)
+            session.finishTasksAndInvalidate()
+            wsSession = nil
             throw e
         } catch {
+            let httpStatus = (task.response as? HTTPURLResponse)?.statusCode
             task.cancel(with: .goingAway, reason: nil)
-            throw MuseProtoError.fallback("Noise 连接失败：\(error.localizedDescription)，已回退网页版")
+            session.finishTasksAndInvalidate()
+            wsSession = nil
+            let ns = error as NSError
+            var diag = "目标 \(diagTarget)，错误码 \(ns.domain) \(ns.code)"
+            if let httpStatus { diag += "，HTTP \(httpStatus)" }
+            throw MuseProtoError.fallback(
+                "Noise 连接失败：\(error.localizedDescription)（\(diag)），已回退网页版")
         }
-        connected = true
-        receiveLoop(task)
     }
 
     func disconnect() {
         connected = false
         ws?.cancel(with: .goingAway, reason: nil)
         ws = nil
+        wsSession?.finishTasksAndInvalidate()
+        wsSession = nil
         transport = nil
         queue.sync {
             unaryHandlers.removeAll()
