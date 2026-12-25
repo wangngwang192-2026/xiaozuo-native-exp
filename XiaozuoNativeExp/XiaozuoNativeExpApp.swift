@@ -868,7 +868,7 @@ final class ChatModel: ObservableObject {
                     messages[idx].retryImage = imageJPEG
                 }
                 // 只有连接真断了才重连；单轮流式出错不拆整条连接（老重连元凶之一）
-                if client?.connected != true { handleDrop() }
+                if !client.connected { handleDrop() }
             }
             sending = false
             taskText = nil
