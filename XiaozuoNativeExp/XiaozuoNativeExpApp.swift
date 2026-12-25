@@ -1,4 +1,4 @@
-// Muse v0.3.6 — 头像动画顺滑(直链视频无缝循环/60帧采样)+液态玻璃dock
+// Muse v0.3.7 — 汲取主力版:键盘系统同曲线+消息区冻结不重排/头像三态光环/少重绘
 // 打开自动连接、断线自动重连；浏览器/分屏/开关等第三方痕迹全部隐藏。
 // 头像同步：上游叠号同款思路——从官方页面头像元素
 // ([data-hatch-avatar-host] video/img) 提取画面帧，定时+回前台刷新。
@@ -1222,6 +1222,7 @@ struct ChatView: View {
     @State private var presentedApproval: MuseApproval? = nil
     @State private var showSettings = false
     @State private var kbHeight: CGFloat = 0
+    @State private var lastKbTarget: CGFloat = -1
     @State private var atBottom = true
     @FocusState private var inputFocused: Bool
     @Namespace private var dockNS
@@ -1235,9 +1236,10 @@ struct ChatView: View {
                     .allowsHitTesting(false)
 
                 if tab == .chat {
+                    // 主力版汲取：消息区尺寸冻结不随键盘逐帧重排(防压扁/重影)，
+                    // 只动底部留白，输入框贴键盘，头像悬浮不动。
                     messageList(geo: geo)
-                        .frame(width: geo.size.width,
-                               height: max(0, geo.size.height - kbHeight))
+                        .frame(width: geo.size.width, height: geo.size.height)
                 } else {
                     tabPage(geo: geo)
                 }
@@ -1245,16 +1247,24 @@ struct ChatView: View {
                 // 悬浮大头像：锚定顶部安全区，键盘开合纹丝不动
                 if tab == .chat {
                     VStack(spacing: 4) {
+                        // 主力版三态汲取：待机/倾听/说话。实验版头像是账号本人
+                        // 同步的，不套主力版固定三段视频(那是另一个人)，用状态
+                        // 光环切换：倾听=聚焦或听写青圈，说话干活=橙圈呼吸。
                         AvatarCircle(image: avatar.image, videoURL: avatar.videoURL, size: 140)
                             .overlay(
                                 Circle().stroke(
                                     chat.sending ? Color.orange.opacity(0.85)
-                                                 : Color.white.opacity(0.9),
-                                    lineWidth: chat.sending ? 3 : 2))
+                                    : (inputFocused || dictation.listening)
+                                        ? Color.cyan.opacity(0.85)
+                                        : Color.white.opacity(0.9),
+                                    lineWidth: (chat.sending || inputFocused
+                                                || dictation.listening) ? 3 : 2))
                             .scaleEffect(chat.sending ? 1.03 : 1.0)
                             .animation(chat.sending
                                        ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true)
                                        : .default, value: chat.sending)
+                            .animation(.easeInOut(duration: 0.25),
+                                       value: inputFocused || dictation.listening)
                             .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
                             .onTapGesture { showSettings = true }
                         Text(avatar.name).font(.system(size: 15, weight: .semibold))
@@ -1338,21 +1348,18 @@ struct ChatView: View {
                     .padding(.bottom, kbHeight + 150)
             }
         }
+        // 主力版汲取：键盘自己的时长+系统曲线(0.38,0.7,0.125,1.0)，
+        // 重复通知去重，开合镜像丝滑，不二次布局。
         .onReceive(NotificationCenter.default.publisher(
-            for: UIResponder.keyboardWillHideNotification)) { _ in
-            withAnimation(.easeOut(duration: 0.25)) { kbHeight = 0 }
+            for: UIResponder.keyboardWillHideNotification)) { note in
+            applyKeyboard(target: 0, note: note)
         }
         .onReceive(NotificationCenter.default.publisher(
             for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey]
                     as? CGRect else { return }
-            let screenH = UIScreen.main.bounds.height
-            let h = max(0, screenH - frame.minY)
-            let dur = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey]
-                       as? NSNumber)?.doubleValue ?? 0.25
-            withAnimation(.easeOut(duration: max(dur, 0.15))) {
-                kbHeight = h > 60 ? h : 0
-            }
+            let h = max(0, UIScreen.main.bounds.height - frame.minY)
+            applyKeyboard(target: h > 60 ? h : 0, note: note)
         }
         .onChange(of: chat.approvals.map { $0.id }) { _ in
             if presentedApproval == nil { presentedApproval = chat.approvals.first }
@@ -1401,6 +1408,17 @@ struct ChatView: View {
             if t == .spaces { Task { await chat.loadSpaces() } }
         }
         .onAppear { dictation.onText = { text in chat.input = text } }
+    }
+
+    private func applyKeyboard(target: CGFloat, note: Notification) {
+        guard abs(target - lastKbTarget) > 0.5 else { return }
+        lastKbTarget = target
+        var dur = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey]
+                   as? NSNumber)?.doubleValue ?? 0.25
+        if dur <= 0 { dur = 0.25 }
+        withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: dur)) {
+            kbHeight = target
+        }
     }
 
     private func floatingButton(_ icon: String, action: @escaping () -> Void) -> some View {
@@ -1546,7 +1564,7 @@ struct ChatView: View {
                         })
                 }
                 .padding(.horizontal, 16)
-                .padding(.bottom, kbHeight > 10 ? 84 : 164)
+                .padding(.bottom, kbHeight > 10 ? kbHeight + 84 : 164)
             }
             .coordinateSpace(name: "chatScroll")
             .scrollDismissesKeyboard(.interactively)
@@ -1563,7 +1581,7 @@ struct ChatView: View {
                 if atBottom { proxy.scrollTo("bottom", anchor: .bottom) }
             }
             .onChange(of: kbHeight) { _ in
-                // 键盘开合：消息区已缩高，立刻+动画后各滚一次到底
+                guard atBottom else { return }
                 proxy.scrollTo("bottom", anchor: .bottom)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                     withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
