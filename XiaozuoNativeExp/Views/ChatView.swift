@@ -383,7 +383,7 @@ struct ChatView: View {
                             .font(.system(size: 10,
                                           weight: selected ? .semibold : .medium))
                     }
-                    .foregroundStyle(selected ? .primary : .secondary.opacity(0.85))
+                    .foregroundStyle(selected ? Color.primary : Color.secondary.opacity(0.85))
                     .frame(maxWidth: .infinity)
                     .frame(height: 46)
                     .background {
