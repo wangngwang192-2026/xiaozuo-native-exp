@@ -1,4 +1,4 @@
-// 小左 v0.3.3 — 媒体内联预览（图/视频/音频）+大头像+静默连接+任务提示+候选卡
+// Muse v0.3.4 — 媒体内联预览（图/视频/音频）+大头像+静默连接+任务提示+候选卡
 // 打开自动连接、断线自动重连；浏览器/分屏/开关等第三方痕迹全部隐藏。
 // 头像同步：上游叠号同款思路——从官方页面头像元素
 // ([data-hatch-avatar-host] video/img) 提取画面帧，定时+回前台刷新。
@@ -85,20 +85,51 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
         let js = """
         const sleep = ms => new Promise(r => setTimeout(r, ms));
         let name = '';
+        const badName = /^(Meta|Hark|Hatch|Home|Chat|Settings|Profile|Account|User|Avatar|Loading|Unknown|New Chat|Log in|Sign up|设置|通用|待登录账号|已登录账号)$/i;
+        const cleanName = (v) => {
+          if (typeof v !== 'string') return '';
+          let t = v.replace(/\\\\+u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+                   .replace(/\\"/g, '"').replace(/\s+/g, ' ').trim();
+          if (t.length < 1 || t.length > 40) return '';
+          if (badName.test(t) || t.includes('@') || /^https?:\/\//i.test(t) || /^\d+$/.test(t)) return '';
+          return t;
+        };
         try {
-          const bad = /^(Meta|Muse|Hark|Hatch|Home|Chat|Settings|Profile|Account|User|Avatar|Loading|Unknown)$/i;
-          const re = /\\\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\\\?"\\s*:\\s*\\\\?"([^"\\\\]{2,60})\\\\?"/g;
+          // 1) __next_f 里 Muse 本体名字段优先，其次通用 display_name
+          const keyGroups = [
+            'muse_name|museName|agent_name|agentName|assistant_name|assistantName|persona_name|personaName|hatch_name|hatchName|bot_name|botName|character_name|characterName',
+            'display_name|displayName|full_name|fullName|preferred_username|nickname|nick_name'
+          ];
           const nf = Array.isArray(self.__next_f) ? self.__next_f : [];
+          const chunks = [];
           for (const e of nf) {
-            const s = Array.isArray(e) && typeof e[1] === 'string' ? e[1]
+            const t = Array.isArray(e) && typeof e[1] === 'string' ? e[1]
                     : (typeof e === 'string' ? e : '');
-            if (!s || s.length > 200000) continue;
-            let m; re.lastIndex = 0;
-            while ((m = re.exec(s)) !== null) {
-              const v = (m[1] || '').trim();
-              if (v && !bad.test(v) && !v.includes('@')) { name = v; break; }
+            if (t && t.length <= 400000) chunks.push(t);
+          }
+          for (const keys of keyGroups) {
+            const re = new RegExp('\\\\\\\\?\"(?:' + keys + ')\\\\\\\\?\"\\\\s*:\\\\s*\\\\\\\\?\"((?:[^\"\\\\\\\\]|\\\\\\\\u[0-9a-fA-F]{4}){1,60})\\\\\\\\?\"', 'g');
+            for (const t of chunks) {
+              let m; re.lastIndex = 0;
+              while ((m = re.exec(t)) !== null) {
+                const v = cleanName(m[1]);
+                if (v) { name = v; break; }
+              }
+              if (name) break;
             }
             if (name) break;
+          }
+          // 2) identity/persona/agent 对象里的 name
+          if (!name) {
+            const re2 = /\\?"(?:identity|persona|agent|muse|assistant)\\?"\s*:\s*\{[^{}]{0,300}?\\?"name\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,60})\\?"/g;
+            for (const t of chunks) {
+              let m; re2.lastIndex = 0;
+              while ((m = re2.exec(t)) !== null) {
+                const v = cleanName(m[1]);
+                if (v) { name = v; break; }
+              }
+              if (name) break;
+            }
           }
         } catch (_) {}
         const sels = [
@@ -128,6 +159,32 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
         }
         // 优先 video（动画），且多段 video 逐个试
         candidates.sort((a, b) => (b.tagName === 'VIDEO') - (a.tagName === 'VIDEO'));
+        // 3) 头像 host 及其祖先的属性/附近短文本（官方顶部名字就在头像旁）
+        if (!name) {
+          outer: for (const el of candidates.slice(0, 4)) {
+            let node = el;
+            for (let depth = 0; node && depth < 5; depth++, node = node.parentElement) {
+              for (const attr of ['data-name', 'data-display-name', 'aria-label', 'title', 'alt']) {
+                const v = cleanName(node.getAttribute && node.getAttribute(attr) || '');
+                if (v && !/avatar|profile|photo|image|picture/i.test(v)) { name = v; break outer; }
+              }
+              if (depth >= 1 && depth <= 3) {
+                for (const kid of node.querySelectorAll(':scope > *')) {
+                  if (kid.contains(el) || kid.querySelector('video,img')) continue;
+                  const v = cleanName(kid.textContent || '');
+                  if (v && v.length <= 24 && !/[。！？.!?，,；;：:]/.test(v)) { name = v; break outer; }
+                }
+              }
+            }
+          }
+        }
+        // 4) 页面标题（如「名字 · Muse」）
+        if (!name && document.title) {
+          const parts = document.title.split(/[·|—–-]/).map(x => cleanName(x)).filter(Boolean);
+          const cand = parts.find(x => !/^Muse$/i.test(x));
+          if (cand && cand.length <= 24) name = cand;
+        }
+
         const drawFrame = (el) => {
           const sw = el.tagName === 'VIDEO' ? el.videoWidth : el.naturalWidth;
           const sh = el.tagName === 'VIDEO' ? el.videoHeight : el.naturalHeight;
@@ -214,17 +271,18 @@ struct WebViewRepresentable: UIViewRepresentable {
 final class AvatarStore: ObservableObject {
     @Published var image: UIImage? = nil
     @Published var videoURL: URL? = nil
-    @Published var name: String = "小左"
+    @Published var name: String = "Muse"
     private var lastKey = ""
     private let cacheURL = FileManager.default
         .urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("avatar.png")
 
     init() {
+        UserDefaults.standard.removeObject(forKey: "avatarName")  // 旧版可能存了错名，弃用
         if let d = try? Data(contentsOf: cacheURL), let img = UIImage(data: d) {
             image = img
         }
-        if let n = UserDefaults.standard.string(forKey: "avatarName"), !n.isEmpty {
+        if let n = UserDefaults.standard.string(forKey: "avatarNameV2"), !n.isEmpty {
             name = n
         }
     }
@@ -232,17 +290,25 @@ final class AvatarStore: ObservableObject {
     func clearCache() {
         image = nil
         videoURL = nil
-        name = "小左"
+        name = "Muse"
         lastKey = ""
         try? FileManager.default.removeItem(at: cacheURL)
-        UserDefaults.standard.removeObject(forKey: "avatarName")
+        UserDefaults.standard.removeObject(forKey: "avatarNameV2")
+    }
+
+    /// 协议侧（session/list 等）提取到的名字，与页面探针同一同步周期更新。
+    func applyProtocolName(_ n: String) {
+        let t = n.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, t.count <= 40, t != name else { return }
+        name = t
+        UserDefaults.standard.set(t, forKey: "avatarNameV2")
     }
 
     func refresh(from web: WebHolder) async {
         guard let probe = await web.probeIdentity() else { return }
         if !probe.name.isEmpty, probe.name != name {
             name = probe.name
-            UserDefaults.standard.set(probe.name, forKey: "avatarName")
+            UserDefaults.standard.set(probe.name, forKey: "avatarNameV2")
         }
         if probe.isVideo, let u = URL(string: probe.url), videoURL != u {
             videoURL = u
@@ -511,6 +577,7 @@ final class ChatModel: ObservableObject {
 
     /// 登录成功后调用：关登录层、自动连接。
     func afterLogin() {
+        avatar?.clearCache()  // 换号：清旧名字/头像缓存，重新同步当前账号
         connFailures = 0
         showConnHint = false
         taskText = nil
@@ -520,6 +587,7 @@ final class ChatModel: ObservableObject {
     }
 
     func logout() {
+        avatar?.clearCache()
         taskText = nil
         showConnHint = false
         connFailures = 0
@@ -647,7 +715,10 @@ final class ChatModel: ObservableObject {
 
     func refreshSessions() async {
         guard let client else { return }
-        if let list = try? await client.sessionList() { sessions = list }
+        if let list = try? await client.sessionList() {
+            sessions = list
+            if let n = client.agentDisplayName { avatar?.applyProtocolName(n) }
+        }
     }
 
     func selectSession(_ id: String) {

@@ -118,6 +118,8 @@ func pbGet(_ fields: [PbField], _ n: Int) -> PbField? { fields.first { $0.field 
 // MARK: - 客户端
 
 final class MuseProtocolClient {
+    /// session/list 等协议响应里提取到的当前 Muse 名字（提取不到为 nil）。
+    private(set) var agentDisplayName: String? = nil
     private static let origin = "https://muse.ai"
     private static let defaultGateway = "wss://hatch.metaaivm.com/v1/noise"
     private static let maxChunk = 60_000
@@ -791,6 +793,32 @@ final class MuseProtocolClient {
 
     // MARK: 会话 / 历史
 
+    /// 递归找 Muse 本体名字段（不拿用户 display_name 冒充，除非在 agent/identity 对象内）。
+    static func extractAgentName(_ v: Any, depth: Int = 0) -> String? {
+        guard depth < 6 else { return nil }
+        let agentKeys = ["muse_name", "museName", "agent_name", "agentName",
+                         "assistant_name", "assistantName", "persona_name", "personaName"]
+        if let d = v as? [String: Any] {
+            for k in agentKeys {
+                if let s = (d[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !s.isEmpty, s.count <= 40 { return s }
+            }
+            for k in ["identity", "persona", "agent", "muse", "assistant"] {
+                if let sub = d[k] as? [String: Any],
+                   let s = (sub["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !s.isEmpty, s.count <= 40 { return s }
+            }
+            for val in d.values {
+                if let r = extractAgentName(val, depth: depth + 1) { return r }
+            }
+        } else if let a = v as? [Any] {
+            for val in a {
+                if let r = extractAgentName(val, depth: depth + 1) { return r }
+            }
+        }
+        return nil
+    }
+
     func sessionList() async throws -> [MuseSessionInfo] {
         let (status, val) = try await unaryJSON(verb: "GET", path: "/api/session/list",
                                                 timeout: 12)
@@ -798,6 +826,7 @@ final class MuseProtocolClient {
             throw MuseProtoError.fallback("拉会话列表失败（HTTP \(status)）")
         }
         let root = try Self.unwrapResult(val)
+        if let n = Self.extractAgentName(root) { agentDisplayName = n }
         var rows: [[String: Any]] = []
         if let d = root as? [String: Any] {
             if let s = d["sessions"] as? [[String: Any]] { rows = s }
