@@ -134,6 +134,12 @@ final class MuseProtocolClient {
     private var unaryHandlers: [UInt64: (Int, Data, Bool, String?) -> Void] = [:]
     private var subscribeAck: ((String?) -> Void)? = nil
     private var chatEventHandler: (([String: Any]) -> Void)? = nil
+    /// 常驻事件通道：连接后就订阅，任务状态/后台进展不用等发消息才有。
+    var persistentEventHandler: (([String: Any]) -> Void)? = nil
+    /// WS 真断开时回调（静默重连用），只触发一次。
+    var onDisconnect: (() -> Void)? = nil
+    private var pingTimer: DispatchSourceTimer? = nil
+    private var disconnectNotified = false
     private(set) var connected = false
 
     init(cookieHeader: String, cookieNames: [String] = []) {
@@ -212,8 +218,22 @@ final class MuseProtocolClient {
         let authToken: String
         let notaryToken: String?
     }
+    // 凭据缓存 240 秒（与上游一致）：短暂断线重连不用重新租 VM，
+    // 少一轮 wake/lease/token，恢复快也不容易把 VM 租约搅乱。
+    private static var credsCache: (key: Int, creds: Creds, at: Date)? = nil
+    private static let credsLock = NSLock()
 
-    private func fetchCreds() async throws -> Creds {
+    private func fetchCreds(forceFresh: Bool = false) async throws -> Creds {
+        let key = cookieHeader.hashValue
+        if !forceFresh {
+            Self.credsLock.lock()
+            let cached = Self.credsCache
+            Self.credsLock.unlock()
+            if let cached, cached.key == key,
+               Date().timeIntervalSince(cached.at) < 240 {
+                return cached.creds
+            }
+        }
         var leased: (vmId: String, vmName: String, gateway: String)? = nil
         var fatalStatus: String? = nil
         var lastErr: String? = nil
@@ -306,8 +326,12 @@ final class MuseProtocolClient {
         if let notary, notary.hasPrefix("delegation.") {
             throw MuseProtoError.cvm("这个账号是机密 VM（CVM），原生协议不可用")
         }
-        return Creds(vmId: lease.vmId, gatewayUrl: lease.gateway,
-                     authToken: authToken, notaryToken: notary)
+        let creds = Creds(vmId: lease.vmId, gatewayUrl: lease.gateway,
+                          authToken: authToken, notaryToken: notary)
+        Self.credsLock.lock()
+        Self.credsCache = (key, creds, Date())
+        Self.credsLock.unlock()
+        return creds
     }
 
     /// Noise WS 固定连 hatch.metaaivm.com（BotArk/muse2api 均如此；叠号重试也回落此地址）。
@@ -330,10 +354,12 @@ final class MuseProtocolClient {
                 try? await Task.sleep(nanoseconds: 800_000_000)
             }
             do {
-                let creds = try await fetchCreds()
+                let creds = try await fetchCreds(forceFresh: attempt > 0)
                 try await connectOnce(creds)
                 connected = true
+                disconnectNotified = false
                 if let task = ws { receiveLoop(task) }
+                startPing()
                 return
             } catch let e as MuseProtoError {
                 if e.isCVM { throw e }
@@ -371,6 +397,9 @@ final class MuseProtocolClient {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpCookieStorage = nil
         cfg.httpShouldSetCookies = false
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 7 * 24 * 3600
+        cfg.waitsForConnectivity = false
         let session = URLSession(configuration: cfg)
         let task = session.webSocketTask(with: req)
         wsSession = session
@@ -406,7 +435,44 @@ final class MuseProtocolClient {
         }
     }
 
+    /// WS ping 心跳：25 秒一次。没有心跳时 NAT/代理会静默掐掉空闲连接，
+    /// 这是「老重连」最常见的原因；ping 失败立刻判定断开走静默重连。
+    private func startPing() {
+        pingTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 25, repeating: 25)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.connected, let ws = self.ws else { return }
+            ws.sendPing { [weak self] error in
+                if error != nil { self?.noteDisconnected() }
+            }
+        }
+        timer.resume()
+        pingTimer = timer
+    }
+
+    /// 回前台时探活：ping 通就什么都不做，不通才重连。
+    func pingNow(_ done: @escaping (Bool) -> Void) {
+        guard connected, let ws else { done(false); return }
+        ws.sendPing { error in done(error == nil) }
+    }
+
+    private func noteDisconnected() {
+        queue.async {
+            guard self.connected, !self.disconnectNotified else { return }
+            self.disconnectNotified = true
+            self.connected = false
+            self.pingTimer?.cancel()
+            self.pingTimer = nil
+            self.failAllPendingLocked("原生连接已断开")
+            let cb = self.onDisconnect
+            DispatchQueue.main.async { cb?() }
+        }
+    }
+
     func disconnect() {
+        pingTimer?.cancel()
+        pingTimer = nil
         connected = false
         ws?.cancel(with: .goingAway, reason: nil)
         ws = nil
@@ -495,8 +561,7 @@ final class MuseProtocolClient {
             guard let self else { return }
             switch result {
             case .failure:
-                self.connected = false
-                self.failAllPending("原生连接已断开")
+                self.noteDisconnected()
             case .success(let msg):
                 if case .data(let d) = msg { self.handleFrame(d) }
                 if self.connected { self.receiveLoop(task) }
@@ -504,14 +569,13 @@ final class MuseProtocolClient {
         }
     }
 
-    private func failAllPending(_ reason: String) {
-        queue.async {
-            let handlers = self.unaryHandlers
-            self.unaryHandlers.removeAll()
-            handlers.values.forEach { $0(0, Data(), true, reason) }
-            self.subscribeAck?(reason)
-            self.subscribeAck = nil
-        }
+    /// 必须在 queue 上调用。
+    private func failAllPendingLocked(_ reason: String) {
+        let handlers = unaryHandlers
+        unaryHandlers.removeAll()
+        handlers.values.forEach { $0(0, Data(), true, reason) }
+        subscribeAck?(reason)
+        subscribeAck = nil
     }
 
     private func handleFrame(_ raw: Data) {
@@ -582,12 +646,12 @@ final class MuseProtocolClient {
             return
         }
         if let error {
-            chatEventHandler?(["event": "_stream_error", "reason": error])
+            emitEvent(["event": "_stream_error", "reason": error])
             return
         }
         if !(200..<300).contains(status) && status != 0 {
-            chatEventHandler?(["event": "_stream_error",
-                               "reason": "请求失败（HTTP \(status)）"])
+            emitEvent(["event": "_stream_error",
+                       "reason": "请求失败（HTTP \(status)）"])
             return
         }
         pushLines(streamId: streamId, bytes: body, end: end)
@@ -629,6 +693,12 @@ final class MuseProtocolClient {
         guard !s.isEmpty,
               let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any]
         else { return }
+        emitEvent(obj)
+    }
+
+    /// 必须在 queue 上调用。
+    private func emitEvent(_ obj: [String: Any]) {
+        persistentEventHandler?(obj)
         chatEventHandler?(obj)
     }
 
@@ -904,16 +974,39 @@ final class MuseProtocolClient {
             }
         }
         let widgets = Self.collectWidgets(entries)
+        // 已被正文标记引用的 widget 不再单独成卡，避免候选卡重复出现
+        var referenced = Set<String>()
+        for entry in entries {
+            if let t = Self.entryText(entry) {
+                for wid in widgets.keys where t.contains("[[hatch_widget:\(wid)]]") {
+                    referenced.insert(wid)
+                }
+            }
+        }
         var out: [MuseHistoryMessage] = []
         var seen = Set<String>()
         for entry in entries {
-            let role = Self.entryRole(entry)
-            guard role == "user" || role == "assistant" else { continue }
+            var role = Self.entryRole(entry)
+            if role != "user" && role != "assistant" {
+                // 纯 widget 条目角色可能不是 assistant，有卡就按助手消息显示
+                if Self.collectWidgets([entry]).isEmpty { continue }
+                role = "assistant"
+            }
             // 子代理事件不进主对话框
             let payload = entry["payload"] as? [String: Any]
             let lane = (entry["stream_lane"] as? String) ?? (payload?["stream_lane"] as? String)
             if lane == "subagent" { continue }
-            guard let rawText = Self.entryText(entry) else { continue }
+            var rawText = Self.entryText(entry)
+            if rawText == nil {
+                // 纯 widget 条目（如头像候选卡）没有正文，也要成卡显示，不能吞
+                let own = Self.collectWidgets([entry]).keys
+                    .filter { !referenced.contains($0) }.sorted()
+                if !own.isEmpty {
+                    rawText = own.map { "[[hatch_widget:\($0)]]" }.joined(separator: "\n")
+                    own.forEach { referenced.insert($0) }
+                }
+            }
+            guard let rawText else { continue }
             let text = Self.applyWidgets(rawText, widgets)
             let mid = (entry["message_id"] as? String) ?? (entry["id"] as? String)
                 ?? UUID().uuidString
@@ -927,9 +1020,29 @@ final class MuseProtocolClient {
         return out
     }
 
+    static func activityCode(_ payload: [String: Any]?) -> String {
+        ((payload?["activity_code"] as? String)
+         ?? (payload?["status"] as? String)
+         ?? (payload?["state"] as? String)
+         ?? (payload?["phase"] as? String)
+         ?? (payload?["activity"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    static func toolName(_ ev: [String: Any], _ payload: [String: Any]?) -> String {
+        for c in [payload, ev] {
+            for key in ["tool_name", "toolName", "name", "tool", "action_type"] {
+                if let v = c?[key] as? String, !v.isEmpty { return v.lowercased() }
+                if let sub = c?[key] as? [String: Any],
+                   let v = sub["name"] as? String, !v.isEmpty { return v.lowercased() }
+            }
+        }
+        return ""
+    }
+
     // MARK: 订阅 + 发消息流式
 
-    private func subscribe(sessionId: String?) async throws {
+    func subscribe(sessionId: String?) async throws {
         var obj: [String: Any] = ["delta_stream": true]
         if let sid = sessionId, !sid.isEmpty { obj["session_id"] = sid }
         let body = try JSONSerialization.data(withJSONObject: obj)
@@ -992,7 +1105,7 @@ final class MuseProtocolClient {
             let once = ResumeOnce()
             var reply = ""
             var bubble = ""
-            var widgets: [String: [String]] = [:]
+            var widgets: [String: MuseWidget] = [:]
             var sawDone = false
             var settleTimer: DispatchWorkItem? = nil
 
@@ -1070,13 +1183,20 @@ final class MuseProtocolClient {
                         sawDone = true
                         scheduleSettle()
                     case "agent.status":
-                        let code = ((payload?["activity_code"] as? String)
-                                    ?? (payload?["status"] as? String)
-                                    ?? (payload?["state"] as? String) ?? "").lowercased()
+                        let code = Self.activityCode(payload)
                         if !code.isEmpty { onStatus(code) }
                         if sawDone { scheduleSettle() }
                     default:
-                        break
+                        // tool.* / message.tool：带工具名上报，UI 映射中文任务提示
+                        if name.hasPrefix("tool.") || name == "message.tool"
+                            || name == "message.part" {
+                            let terminal = ["result", "done", "complete", "finish",
+                                            "end", "error", "fail", "cancel"]
+                                .contains { name.contains($0) }
+                            if !terminal {
+                                onStatus("tool:" + Self.toolName(ev, payload))
+                            }
+                        }
                     }
                 }
                 do {
@@ -1108,40 +1228,33 @@ final class MuseProtocolClient {
         throw MuseProtoError.fallback("没收到回复文本查看")
     }
 
-    // MARK: 选项 widget（上游 protocol_muse.rs parse_muse_widget_entry 同款思路）
-    /// 从历史/流式事件里递归收集 widget_id -> 选项文案。
-    static func collectWidgets(_ roots: [Any]) -> [String: [String]] {
-        var out: [String: [String]] = [:]
+    // MARK: widget（选项 / 头像候选图 / 文本 / 占位）
+    // kind 与字段依据上游叠号 parse_muse_widget_entry：
+    // option/options/choice/quick_reply -> data.options[].label
+    // image_options -> data.images[]（label/title/caption/name + 图片来源字段）
+    // idea/generic_list、text_with_button -> 文本；其余给占位卡，绝不吞掉。
+    enum MuseWidget {
+        case options([String])
+        case imageOptions([(label: String, source: String)])
+        case text(String)
+        case placeholder
+    }
+
+    static func collectWidgets(_ roots: [Any]) -> [String: MuseWidget] {
+        var out: [String: MuseWidget] = [:]
         func scan(_ v: Any, depth: Int) {
             if depth > 8 { return }
             if let d = v as? [String: Any] {
-                let payload = d["payload"] as? [String: Any]
-                let wid = (d["widget_id"] as? String) ?? (payload?["widget_id"] as? String)
-                if let wid {
-                    var dataVal: Any = payload?["data"] ?? d["data"] ?? NSNull()
-                    if let str = dataVal as? String,
-                       let obj = try? JSONSerialization.jsonObject(with: Data(str.utf8)) {
-                        dataVal = obj
-                    }
-                    let dd = dataVal as? [String: Any]
-                    let kind = ((payload?["kind"] as? String) ?? (d["kind"] as? String)
-                                ?? (dd?["kind"] as? String) ?? "").lowercased()
-                    if ["option","options","choice","choices","quick_reply","quick_replies"].contains(kind),
-                       let arr = (dd?["options"] as? [Any]) ?? (dd?["choices"] as? [Any])
-                                 ?? (dd?["buttons"] as? [Any]) ?? (dd?["items"] as? [Any]) {
-                        var opts: [String] = []
-                        for item in arr {
-                            let label = (item as? String)
-                                ?? ((item as? [String: Any])?["label"] as? String)
-                                ?? ((item as? [String: Any])?["text"] as? String)
-                                ?? ((item as? [String: Any])?["title"] as? String)
-                                ?? ((item as? [String: Any])?["value"] as? String)
-                            if let label {
-                                let clean = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !clean.isEmpty && !opts.contains(clean) { opts.append(clean) }
+                if let (wid, w) = parseWidgetEntry(d) { out[wid] = w }
+                // widgets/presentations 字典形态：key 即 widget_id（上游同款）
+                for key in ["widgets", "presentations"] {
+                    if let dict = d[key] as? [String: Any] {
+                        for (wid, val) in dict {
+                            if var entry = val as? [String: Any] {
+                                if entry["widget_id"] == nil { entry["widget_id"] = wid }
+                                if let (_, w) = parseWidgetEntry(entry) { out[wid] = w }
                             }
                         }
-                        if !opts.isEmpty { out[wid] = opts }
                     }
                 }
                 for (_, val) in d { scan(val, depth: depth + 1) }
@@ -1153,20 +1266,145 @@ final class MuseProtocolClient {
         return out
     }
 
-    /// 把 [[hatch_widget:id]] 换成 [[muse_options]] 块供 UI 渲染按钮；解析不到就删掉标记。
-    static func applyWidgets(_ text: String, _ widgets: [String: [String]]) -> String {
+    private static func parseWidgetEntry(_ entry: [String: Any]) -> (String, MuseWidget)? {
+        let payload = entry["payload"] as? [String: Any]
+        let wid = [payload?["widget_id"], entry["widget_id"],
+                   payload?["presentation_id"], entry["presentation_id"]]
+            .compactMap { $0 as? String }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        guard let wid else { return nil }
+        var dataVal: Any = payload?["data"] ?? entry["data"] ?? NSNull()
+        if let str = dataVal as? String,
+           let obj = try? JSONSerialization.jsonObject(with: Data(str.utf8)) {
+            dataVal = obj
+        }
+        let dd = dataVal as? [String: Any]
+        let kind = ((payload?["kind"] as? String) ?? (entry["kind"] as? String)
+                    ?? (dd?["kind"] as? String) ?? "").lowercased()
+
+        func clean(_ v: Any?) -> String? {
+            guard let s = v as? String else { return nil }
+            let t = s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            return t.isEmpty ? nil : t
+        }
+        func imageSource(_ item: [String: Any]) -> String {
+            for key in ["url", "image_url", "imageUrl", "src", "path", "file_path",
+                        "filePath", "thumbnail_url", "thumbnailUrl", "preview_url",
+                        "sandbox_url", "uri", "href"] {
+                if let v = item[key] as? String, !v.isEmpty { return v }
+            }
+            for key in ["image", "file", "media", "asset"] {
+                if let sub = item[key] as? [String: Any] {
+                    let v = imageSource(sub)
+                    if !v.isEmpty { return v }
+                }
+                if let v = item[key] as? String, v.contains("/") { return v }
+            }
+            return ""
+        }
+
+        if ["option", "options", "choice", "choices", "quick_reply", "quick_replies"].contains(kind),
+           let arr = (dd?["options"] as? [Any]) ?? (dd?["choices"] as? [Any])
+                     ?? (dd?["buttons"] as? [Any]) ?? (dd?["items"] as? [Any]) {
+            var opts: [String] = []
+            for item in arr {
+                let label = clean(item as? String)
+                    ?? clean((item as? [String: Any])?["label"])
+                    ?? clean((item as? [String: Any])?["text"])
+                    ?? clean((item as? [String: Any])?["title"])
+                    ?? clean((item as? [String: Any])?["value"])
+                if let label, !opts.contains(label) { opts.append(label) }
+            }
+            if !opts.isEmpty { return (wid, .options(opts)) }
+        }
+
+        // 头像候选等图片选择卡
+        let imageArr = (dd?["images"] as? [Any]) ?? (dd?["image_options"] as? [Any])
+            ?? (kind.contains("image") || kind.contains("avatar")
+                ? ((dd?["options"] as? [Any]) ?? (dd?["items"] as? [Any])) : nil)
+        if kind == "image_options" || kind.contains("avatar") || imageArr != nil,
+           let arr = imageArr {
+            var cands: [(label: String, source: String)] = []
+            for (i, item) in arr.enumerated() {
+                if let str = item as? String {
+                    cands.append(("选项 \(i + 1)", str))
+                    continue
+                }
+                guard let obj = item as? [String: Any] else { continue }
+                let label = clean(obj["label"]) ?? clean(obj["title"])
+                    ?? clean(obj["caption"]) ?? clean(obj["name"])
+                    ?? clean(obj["value"]) ?? "选项 \(i + 1)"
+                cands.append((label, imageSource(obj)))
+            }
+            if !cands.isEmpty { return (wid, .imageOptions(cands)) }
+        }
+
+        if ["idea", "idea_group", "generic_list"].contains(kind) {
+            var lines: [String] = []
+            if let t = clean(dd?["title"]) { lines.append("**\(t)**") }
+            if let t = clean(dd?["summary"]) { lines.append(t) }
+            for key in ["items", "ideas"] {
+                for item in (dd?[key] as? [[String: Any]]) ?? [] {
+                    let t = clean(item["title"]) ?? clean(item["name"]) ?? ""
+                    let sub = clean(item["summary"]) ?? clean(item["description"]) ?? ""
+                    if !t.isEmpty && !sub.isEmpty { lines.append("- **\(t)**：\(sub)") }
+                    else if !t.isEmpty { lines.append("- \(t)") }
+                    else if !sub.isEmpty { lines.append("- \(sub)") }
+                }
+            }
+            if !lines.isEmpty { return (wid, .text(lines.joined(separator: "\n"))) }
+        }
+
+        if ["text_with_button", "complimentary_subscription"].contains(kind) {
+            let box = (dd?["textWithButton"] as? [String: Any])
+                ?? (dd?["text_with_button"] as? [String: Any]) ?? dd
+            var parts: [String] = []
+            if let t = clean(box?["text"]) ?? clean(box?["body"]) ?? clean(box?["title"]) {
+                parts.append(t)
+            }
+            let btn = (box?["button"] as? [String: Any]) ?? box
+            if let label = clean(btn?["label"]) ?? clean(btn?["buttonLabel"]) {
+                if let url = clean(btn?["url"]) ?? clean(btn?["buttonUrl"]) {
+                    parts.append("[\(label)](\(url))")
+                } else { parts.append(label) }
+            }
+            if !parts.isEmpty { return (wid, .text(parts.joined(separator: "\n"))) }
+        }
+
+        let fallback = [dd?["markdown"], dd?["fallback_text"], dd?["fallbackText"],
+                        payload?["display_text"], entry["display_text"],
+                        payload?["reply_to_text"], entry["reply_to_text"],
+                        dd?["display_text"], dd?["reply_to_text"],
+                        dd?["title"], dd?["name"]]
+            .compactMap { clean($0) }
+            .first { !$0.contains("[[hatch_widget:") }
+        if let fallback { return (wid, .text(fallback)) }
+        if !kind.isEmpty { return (wid, .placeholder) }
+        return (wid, .placeholder)
+    }
+
+    /// 把 [[hatch_widget:id]] 换成 UI 可渲染的标记块；解析不到给占位卡，不吞。
+    static func applyWidgets(_ text: String, _ widgets: [String: MuseWidget]) -> String {
         guard text.contains("[[hatch_widget:") else { return text }
         var out = text
         while let start = out.range(of: "[[hatch_widget:"),
               let end = out.range(of: "]]", range: start.upperBound..<out.endIndex) {
             let wid = String(out[start.upperBound..<end.lowerBound])
             let replacement: String
-            if let opts = widgets[wid], !opts.isEmpty {
+            switch widgets[wid] {
+            case .options(let opts) where !opts.isEmpty:
                 replacement = "\n[[muse_options]]\n"
                     + opts.map { "- \($0)" }.joined(separator: "\n")
                     + "\n[[/muse_options]]\n"
-            } else {
-                replacement = ""
+            case .imageOptions(let cands) where !cands.isEmpty:
+                replacement = "\n[[muse_image_options]]\n"
+                    + cands.map { "\($0.label)\t\($0.source)" }.joined(separator: "\n")
+                    + "\n[[/muse_image_options]]\n"
+            case .text(let t):
+                replacement = "\n\(t)\n"
+            default:
+                replacement = "\n[[muse_widget_placeholder]]\n"
             }
             out.replaceSubrange(start.lowerBound..<end.upperBound, with: replacement)
         }

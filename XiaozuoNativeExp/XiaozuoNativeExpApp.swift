@@ -1,4 +1,4 @@
-// 小左 v0.3.1 — 真 App 级界面：全屏单聊天、悬浮大头像、原生登录页
+// 小左 v0.3.2 — 大头像140+连接静默稳定+任务提示+头像候选卡
 // 打开自动连接、断线自动重连；浏览器/分屏/开关等第三方痕迹全部隐藏。
 // 头像同步：上游叠号同款思路——从官方页面头像元素
 // ([data-hatch-avatar-host] video/img) 提取画面帧，定时+回前台刷新。
@@ -355,6 +355,12 @@ final class ChatModel: ObservableObject {
     @Published var toast: String? = nil
     @Published var approvals: [MuseApproval] = []
     @Published var sending = false
+    /// 头像下任务提示（思考中/生成图片中…），无任务为 nil，不显示已连接。
+    @Published var taskText: String? = nil
+    /// 连接提示只在连接中/失败且持续一会儿后才露面（原生风），正常不显示。
+    @Published var showConnHint = false
+    private var connHintTask: Task<Void, Never>? = nil
+    private var connFailures = 0
     @Published var spaces: [MuseSpaceInfo] = []
     @Published var spacesLoaded = false
     private var historyLimit = 40
@@ -368,9 +374,113 @@ final class ChatModel: ObservableObject {
     var statusText: String {
         switch phase {
         case .connected: return "已连接"
-        case .connecting, .checking: return "连接中"
-        case .reconnecting: return "重连中"
+        case .connecting, .checking: return "正在连接…"
+        case .reconnecting: return "连接失败，正在重试"
         case .loggedOut: return "未登录"
+        }
+    }
+
+    /// 头像下小提示：任务优先，其次连接异常；都正常时 nil（什么都不显示）。
+    var hintText: String? {
+        if !approvals.isEmpty { return "等待审批" }
+        if let taskText { return taskText }
+        if showConnHint && phase != .connected && phase != .loggedOut {
+            return statusText
+        }
+        return nil
+    }
+
+    private func armConnHint() {
+        connHintTask?.cancel()
+        // 首次连接 1.5 秒内连上就不露面；失败过就立刻显示重试提示
+        if connFailures > 0 { showConnHint = true; return }
+        connHintTask = Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !Task.isCancelled, phase != .connected { showConnHint = true }
+        }
+    }
+
+    /// 活动码/工具名 -> 中文任务提示（活动码分类与上游一致）
+    static func taskLabel(for code: String) -> String? {
+        let c = code.lowercased()
+        if c.hasPrefix("tool:") {
+            let tool = String(c.dropFirst(5))
+            return toolLabel(tool)
+        }
+        if ["", "idle", "ready", "done", "completed", "finished", "stopped",
+            "available", "standby", "online", "sleeping",
+            "waiting_for_user", "waiting_input"].contains(c) { return nil }
+        if c.contains("approv") || c.contains("permission") || c.contains("consent")
+            || c.contains("confirm") || c.contains("requires_action") {
+            return "等待审批"
+        }
+        if c.contains("image") || c.contains("picture") || c.contains("photo") {
+            return "生成图片中"
+        }
+        if c.contains("video") { return "生成视频中" }
+        if c.contains("search") || c.contains("browse") || c.contains("web") {
+            return "搜索中"
+        }
+        if c.contains("respond") || c.contains("reply") || c.contains("stream")
+            || c.contains("generating_text") || c.contains("writing") {
+            return "正在回复"
+        }
+        if c.contains("think") || c.contains("reason") || c.contains("planning") {
+            return "思考中"
+        }
+        if c.contains("subagent") { return "工作中" }
+        if c.contains("tool") || c.contains("execut") || c.contains("running") {
+            return "工作中"
+        }
+        if c.contains("error") || c.contains("failed") { return nil }
+        return "工作中"
+    }
+
+    static func toolLabel(_ tool: String) -> String {
+        let t = tool.lowercased()
+        if t.contains("image") || t.contains("avatar") || t.contains("picture")
+            || t.contains("photo") || t.contains("media") && t.contains("generat") {
+            return "生成图片中"
+        }
+        if t.contains("video") { return "生成视频中" }
+        if t.contains("search") { return "搜索中" }
+        if t.contains("browser") || t.contains("browse") || t.contains("web")
+            || t.contains("fetch") || t.contains("url") { return "浏览网页中" }
+        if t.contains("exec") || t.contains("shell") || t.contains("command")
+            || t.contains("terminal") || t.contains("bash") { return "执行命令中" }
+        if t.contains("read") || t.contains("open") || t.contains("list")
+            || t.contains("cat") { return "读取文件中" }
+        if t.contains("write") || t.contains("edit") || t.contains("create")
+            || t.contains("save") { return "写入文件中" }
+        if t.contains("subagent") || t.contains("spawn") || t.contains("delegate") {
+            return "工作中"
+        }
+        return "工作中"
+    }
+
+    private func handleStatusCode(_ code: String) {
+        taskText = Self.taskLabel(for: code)
+    }
+
+    /// 常驻订阅事件：不在发送中也能显示后台任务状态。
+    private func handlePersistentEvent(_ ev: [String: Any]) {
+        let name = ((ev["event"] as? String) ?? (ev["event_name"] as? String) ?? "")
+            .lowercased()
+        let payload = ev["payload"] as? [String: Any]
+        let lane = (ev["stream_lane"] as? String) ?? (payload?["stream_lane"] as? String)
+        if lane == "subagent" { return }
+        if name == "agent.status" {
+            handleStatusCode(MuseProtocolClient.activityCode(payload))
+        } else if name.hasPrefix("tool.") || name == "message.tool" {
+            let terminal = ["result", "done", "complete", "finish", "end",
+                            "error", "fail", "cancel"].contains { name.contains($0) }
+            if !terminal {
+                taskText = Self.toolLabel(MuseProtocolClient.toolName(ev, payload))
+            }
+        } else if name == "delta.text_append" {
+            if taskText == nil || taskText == "思考中" { taskText = "正在回复" }
+        } else if name == "delta.message_done" || name == "message.assistant" {
+            if !sending { taskText = nil }
         }
     }
 
@@ -400,12 +510,18 @@ final class ChatModel: ObservableObject {
 
     /// 登录成功后调用：关登录层、自动连接。
     func afterLogin() {
+        connFailures = 0
+        showConnHint = false
+        taskText = nil
         phase = .connecting
         connectTask?.cancel()
         connectTask = Task { await connectLoop(first: true) }
     }
 
     func logout() {
+        taskText = nil
+        showConnHint = false
+        connFailures = 0
         connectTask?.cancel()
         approvalTask?.cancel()
         client?.disconnect()
@@ -424,6 +540,7 @@ final class ChatModel: ObservableObject {
         var isFirst = first
         while !Task.isCancelled {
             phase = isFirst ? .connecting : .reconnecting
+            armConnHint()
             let snap = await web?.cookieSnapshot() ?? (header: "", names: [])
             if snap.header.isEmpty {
                 phase = .loggedOut
@@ -434,7 +551,18 @@ final class ChatModel: ObservableObject {
                 try await c.connect()
                 client = c
                 phase = .connected
+                connFailures = 0
+                showConnHint = false
+                connHintTask?.cancel()
                 toast = nil
+                c.persistentEventHandler = { [weak self] ev in
+                    Task { @MainActor in self?.handlePersistentEvent(ev) }
+                }
+                c.onDisconnect = { [weak self] in
+                    Task { @MainActor in self?.handleDrop() }
+                }
+                // 连接后常驻订阅：状态事件与保活都靠它，不用等发消息
+                try? await c.subscribe(sessionId: selectedSessionId)
                 startApprovalPolling()
                 await refreshSessions()
                 if selectedSessionId == nil { selectedSessionId = sessions.first?.id }
@@ -451,12 +579,15 @@ final class ChatModel: ObservableObject {
                     toast = "这个账号暂时用不了，请换个账号登录"
                     return
                 }
-                toast = "连接不稳，正在重试"
+                connFailures += 1
+                showConnHint = true
             } catch {
-                toast = "连接不稳，正在重试"
+                connFailures += 1
+                showConnHint = true
             }
             isFirst = false
-            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            let jitter = UInt64.random(in: 0...800_000_000)
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000 + jitter)
             delay = min(delay * 2, 20)
         }
     }
@@ -469,6 +600,27 @@ final class ChatModel: ObservableObject {
         connectTask = Task { await connectLoop(first: false) }
     }
 
+    /// WS 真断开：静默重连，不弹窗不刷屏；提示只在头像下小字。
+    private func handleDrop() {
+        guard phase == .connected || phase == .connecting else { return }
+        connFailures += 1
+        reconnect()
+    }
+
+    /// 回前台探活：通着就什么都不做；断了立刻重连，不等退避。
+    func foregroundCheck() {
+        refreshAvatarNow()
+        guard phase == .connected, let client else {
+            if phase == .reconnecting { reconnect() }
+            return
+        }
+        client.pingNow { [weak self] ok in
+            if !ok {
+                Task { @MainActor in self?.handleDrop() }
+            }
+        }
+    }
+
     private func startApprovalPolling() {
         approvalTask?.cancel()
         approvalTask = Task {
@@ -479,7 +631,7 @@ final class ChatModel: ObservableObject {
                         approvals = list
                     }
                 }
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
             }
         }
     }
@@ -538,13 +690,7 @@ final class ChatModel: ObservableObject {
         spacesLoaded = true
     }
 
-    var activityText: String {
-        if sending {
-            return (messages.last?.text == "…" || messages.last?.text.isEmpty == true)
-                ? "思考中" : "正在回复"
-        }
-        return statusText
-    }
+    var activityText: String { hintText ?? "" }
 
     /// 重置账号：只清本机登录态与缓存，不删服务器账号
     func resetAccount() {
@@ -590,6 +736,7 @@ final class ChatModel: ObservableObject {
         }
         input = ""
         sending = true
+        taskText = "思考中"
         messages.append(ChatMessage(mine: true, text: t, imageData: imageJPEG, date: Date()))
         messages.append(ChatMessage(mine: false, text: "…"))
         let idx = messages.count - 1
@@ -604,7 +751,9 @@ final class ChatModel: ObservableObject {
                             self.messages[idx].text = cumulative
                         }
                     },
-                    onStatus: { _ in })
+                    onStatus: { [weak self] code in
+                        Task { @MainActor in self?.handleStatusCode(code) }
+                    })
                 if idx < messages.count { messages[idx].text = final }
                 await refreshSessions()
             } catch {
@@ -614,9 +763,11 @@ final class ChatModel: ObservableObject {
                     messages[idx].retryText = t
                     messages[idx].retryImage = imageJPEG
                 }
-                reconnect()
+                // 只有连接真断了才重连；单轮流式出错不拆整条连接（老重连元凶之一）
+                if client?.connected != true { handleDrop() }
             }
             sending = false
+            taskText = nil
         }
     }
 
@@ -653,7 +804,7 @@ struct ContentView: View {
             chat.start()
         }
         .onChange(of: scenePhase) { p in
-            if p == .active { chat.refreshAvatarNow() }
+            if p == .active { chat.foregroundCheck() }
         }
     }
 }
@@ -848,7 +999,7 @@ struct ChatView: View {
                 // 悬浮大头像：锚定顶部安全区，键盘开合纹丝不动
                 if tab == .chat {
                     VStack(spacing: 4) {
-                        AvatarCircle(image: avatar.image, videoURL: avatar.videoURL, size: 110)
+                        AvatarCircle(image: avatar.image, videoURL: avatar.videoURL, size: 140)
                             .overlay(
                                 Circle().stroke(
                                     chat.sending ? Color.orange.opacity(0.85)
@@ -860,15 +1011,19 @@ struct ChatView: View {
                                        : .default, value: chat.sending)
                             .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
                             .onTapGesture { showSettings = true }
-                        HStack(spacing: 5) {
-                            Text(avatar.name).font(.system(size: 15, weight: .semibold))
-                            Circle()
-                                .fill(chat.phase == .connected ? Color.green : Color.orange)
-                                .frame(width: 8, height: 8)
-                            Text(chat.activityText).font(.caption).foregroundColor(.secondary)
+                        Text(avatar.name).font(.system(size: 15, weight: .semibold))
+                            .padding(.horizontal, 12).padding(.vertical, 4)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        if let hint = chat.hintText {
+                            HStack(spacing: 6) {
+                                Circle().fill(Color.orange).frame(width: 7, height: 7)
+                                    .opacity(0.9)
+                                Text(hint).font(.caption).foregroundColor(.secondary)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 3)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .transition(.opacity)
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 4)
-                        .background(.ultraThinMaterial, in: Capsule())
                     }
                     .padding(.top, geo.safeAreaInsets.top + 4)
                     .zIndex(5)
@@ -1088,7 +1243,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 14) {
-                    Color.clear.frame(height: geo.safeAreaInsets.top + 168)
+                    Color.clear.frame(height: geo.safeAreaInsets.top + 202)
                     ForEach(Array(chat.messages.enumerated()), id: \.element.id) { i, m in
                         if let label = timeLabel(at: i) {
                             Text(label)
@@ -1467,6 +1622,8 @@ struct MessageRow: View {
     enum Segment {
         case text(String)
         case options([String])
+        case imageOptions([(label: String, source: String)])
+        case placeholder
         case image(String, String)   // alt, url/path
         case file(String, String)    // name, path
     }
@@ -1475,7 +1632,26 @@ struct MessageRow: View {
         var out: [Segment] = []
         var rest = message.text
         while !rest.isEmpty {
-            if let s = rest.range(of: "[[muse_options]]"),
+            if let s = rest.range(of: "[[muse_image_options]]"),
+               let e = rest.range(of: "[[/muse_image_options]]", range: s.upperBound..<rest.endIndex) {
+                let before = String(rest[..<s.lowerBound])
+                out.append(contentsOf: textSegments(before))
+                let body = String(rest[s.upperBound..<e.lowerBound])
+                let cands: [(label: String, source: String)] = body
+                    .split(separator: "\n").enumerated().map { i, line in
+                        let parts = line.split(separator: "\t", maxSplits: 1)
+                        let label = parts.first.map(String.init) ?? "选项 \(i + 1)"
+                        let source = parts.count > 1 ? String(parts[1]) : ""
+                        return (label.isEmpty ? "选项 \(i + 1)" : label, source)
+                    }
+                if !cands.isEmpty { out.append(.imageOptions(cands)) }
+                rest = String(rest[e.upperBound...])
+            } else if let s = rest.range(of: "[[muse_widget_placeholder]]") {
+                let before = String(rest[..<s.lowerBound])
+                out.append(contentsOf: textSegments(before))
+                out.append(.placeholder)
+                rest = String(rest[s.upperBound...])
+            } else if let s = rest.range(of: "[[muse_options]]"),
                let e = rest.range(of: "[[/muse_options]]", range: s.upperBound..<rest.endIndex) {
                 let before = String(rest[..<s.lowerBound])
                 out.append(contentsOf: textSegments(before))
@@ -1570,6 +1746,18 @@ struct MessageRow: View {
                     }
                 }
             }
+        case .imageOptions(let cands):
+            ImageOptionsGrid(cands: cands, chat: chat)
+        case .placeholder:
+            HStack(spacing: 10) {
+                Image(systemName: "rectangle.on.rectangle")
+                    .foregroundColor(.secondary)
+                Text("这里有一张卡片，暂时显示不出来")
+                    .font(.subheadline).foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 12)
+            .background(Color(.secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 16))
         case .image(let alt, let url):
             RemoteImageView(source: url, chat: chat)
                 .frame(maxWidth: 260)
@@ -1605,6 +1793,52 @@ struct MessageRow: View {
     }
 }
 
+/// 头像候选等图片选择卡：网格渲染，点选后发送选择。
+struct ImageOptionsGrid: View {
+    let cands: [(label: String, source: String)]
+    @ObservedObject var chat: ChatModel
+    @State private var picked: String? = nil
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                            GridItem(.flexible(), spacing: 10)], spacing: 10) {
+            ForEach(Array(cands.enumerated()), id: \.offset) { _, cand in
+                Button {
+                    picked = cand.label
+                    chat.sendOption(cand.label)
+                } label: {
+                    VStack(spacing: 6) {
+                        if cand.source.isEmpty {
+                            RoundedRectangle(cornerRadius: 14)
+                                .fill(Color(.secondarySystemBackground))
+                                .frame(height: 170)
+                                .overlay(Image(systemName: "photo")
+                                    .foregroundColor(.secondary))
+                        } else {
+                            RemoteImageView(source: cand.source, chat: chat)
+                                .frame(height: 170)
+                                .frame(maxWidth: .infinity)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                        Text(cand.label)
+                            .font(.caption)
+                            .foregroundColor(picked == cand.label ? .primary : .secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(6)
+                    .background(Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16)
+                        .stroke(picked == cand.label ? Color.primary : Color.clear,
+                                lineWidth: 2))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: 340)
+    }
+}
+
 struct ShareItem: Identifiable {
     let id = UUID()
     let url: URL
@@ -1634,12 +1868,18 @@ struct RemoteImageView: View {
             }
         }
         .task {
-            if source.hasPrefix("http"), let u = URL(string: source),
-               let (d, _) = try? await URLSession.shared.data(from: u) {
+            var src = source.trimmingCharacters(in: .whitespaces)
+            if src.hasPrefix("sandbox://") { src = String(src.dropFirst("sandbox://".count)) }
+            if src.hasPrefix("data:"), let comma = src.firstIndex(of: ","),
+               let d = Data(base64Encoded: String(src[src.index(after: comma)...])) {
+                image = UIImage(data: d)
+            } else if src.hasPrefix("http"), let u = URL(string: src),
+                      let (d, _) = try? await URLSession.shared.data(from: u) {
                 image = UIImage(data: d)
             } else {
-                var rel = source
+                var rel = src
                 if rel.hasPrefix("/fs/raw/") { rel = String(rel.dropFirst("/fs/raw/".count)) }
+                if rel.hasPrefix("/") { rel = String(rel.dropFirst()) }
                 if !rel.hasPrefix("workspace/") { rel = "workspace/" + rel }
                 if let d = await chat.fetchFile(rel) { image = UIImage(data: d) }
             }
