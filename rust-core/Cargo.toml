@@ -1,0 +1,21 @@
+[package]
+name = "xiaozuo-muse-core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Minimal Muse native-protocol core for XiaozuoNativeExp (experimental)"
+
+[lib]
+name = "xiaozuo_muse_core"
+crate-type = ["staticlib", "rlib"]
+
+# 二期接通时启用（本机无 cargo，未编译验证）：
+# snow = "0.9"                # Noise_XX_25519_AESGCM_SHA256
+# tokio = { version = "1", features = ["rt", "time"] }
+# tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+# reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
+# serde_json = "1"
+# futures-util = "0.3"
+# sha2 = "0.10"
+# uuid = { version = "1", features = ["v4"] }
+# rand = "0.9"

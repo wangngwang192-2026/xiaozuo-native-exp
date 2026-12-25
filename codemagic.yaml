@@ -1,0 +1,32 @@
+workflows:
+  ios-unsigned-exp:
+    name: XiaozuoNativeExp unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate project
+        script: xcodegen generate
+      - name: Build unsigned
+        script: |
+          xcodebuild build \
+            -project XiaozuoNativeExp.xcodeproj \
+            -scheme XiaozuoNativeExp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+      - name: Package IPA
+        script: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/XiaozuoNativeExp.app Payload/
+          zip -qry XiaozuoNativeExp-unsigned.ipa Payload
+          ls -lh XiaozuoNativeExp-unsigned.ipa
+    artifacts:
+      - XiaozuoNativeExp-unsigned.ipa
