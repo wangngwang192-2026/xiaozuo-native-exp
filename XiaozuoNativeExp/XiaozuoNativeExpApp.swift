@@ -1,4 +1,4 @@
-// Muse v0.3.5 — 修连接发不出/键盘布局/顶部位置/名字误提取/候选卡深挖
+// Muse v0.3.6 — 头像动画顺滑(直链视频无缝循环/60帧采样)+液态玻璃dock
 // 打开自动连接、断线自动重连；浏览器/分屏/开关等第三方痕迹全部隐藏。
 // 头像同步：上游叠号同款思路——从官方页面头像元素
 // ([data-hatch-avatar-host] video/img) 提取画面帧，定时+回前台刷新。
@@ -80,8 +80,10 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     /// 头像+名字探针：选择器与上游叠号 webview_scripts.rs extractAvatar 一致；
-    /// video 采样 6 帧做动画，img 采样 1 帧；canvas 被污染时回退返回 src URL。
-    func probeIdentity() async -> (name: String, frames: [Data], url: String, isVideo: Bool)? {
+    /// 头像动画优先直链 video 交 AVPlayer 无缝循环；无直链才采样完整循环 60 帧。
+    /// knownURL 命中时跳过重采样，避免每分钟采样把动画卡住。
+    func probeIdentity(knownURL: String = "")
+        async -> (name: String, frames: [Data], url: String, isVideo: Bool, loop: Double)? {
         let js = """
         const sleep = ms => new Promise(r => setTimeout(r, ms));
         let name = '';
@@ -189,7 +191,7 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
         const drawFrame = (el) => {
           const sw = el.tagName === 'VIDEO' ? el.videoWidth : el.naturalWidth;
           const sh = el.tagName === 'VIDEO' ? el.videoHeight : el.naturalHeight;
-          const size = 240;
+          const size = 280;
           const c = document.createElement('canvas');
           c.width = size; c.height = size;
           const ctx = c.getContext('2d');
@@ -198,37 +200,64 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
           const sig = ctx.getImageData(60, 60, 120, 120).data;
           let sum = 0;
           for (let i = 0; i < sig.length; i += 16) sum += sig[i] + sig[i + 1] * 2 + sig[i + 2] * 3;
-          return {url: c.toDataURL('image/png'), sum};
+          return {url: c.toDataURL('image/jpeg', 0.78), sum};
         };
         for (const el of candidates) {
           const src = el.currentSrc || el.src || el.poster || '';
           const httpSrc = src.startsWith('http') ? src : '';
           try {
             if (el.tagName === 'VIDEO') {
+              // 同一个头像已同步过：不重采样，直接报缓存命中
+              if (knownURL && src && src === knownURL) {
+                return JSON.stringify({name, frames: [], url: src, animated: true,
+                                       video: /^https?:/i.test(src), cached: true});
+              }
+              // 直链可播视频优先：原生播放器无缝循环，最顺滑
+              if (httpSrc && /\.(mp4|mov|m4v)(\?|$)/i.test(httpSrc)) {
+                const d = (isFinite(el.duration) && el.duration > 0.5) ? el.duration : 5;
+                return JSON.stringify({name, frames: [], url: httpSrc, animated: true,
+                                       video: true, loop: d});
+              }
               el.muted = true; el.playsInline = true; el.loop = true;
               el.style.visibility = 'visible'; el.style.opacity = '1';
               try { await el.play(); } catch (_) {}
-              // 等画面真的推进
               const t0 = el.currentTime;
               for (let i = 0; i < 20 && el.currentTime - t0 < 0.15; i++) {
                 try { await el.play(); } catch (_) {}
                 await sleep(120);
               }
               if (el.readyState < 2 || el.videoWidth < 24) continue;
+              // 采样完整一个循环 60 帧：能 seek 就按时间点精确取帧，
+              // 帧间隔均匀、首尾相接，循环无停顿无跳帧
+              const dur = (isFinite(el.duration) && el.duration > 0.5) ? el.duration : 5;
+              const N = 60;
               const frames = []; const sums = [];
-              for (let i = 0; i < 16; i++) {
-                const f = drawFrame(el);
-                frames.push(f.url); sums.push(f.sum);
-                await sleep(130);
+              if (isFinite(el.duration) && el.duration > 0.5) {
+                try { el.pause(); } catch (_) {}
+                for (let i = 0; i < N; i++) {
+                  const t = (i / N) * dur;
+                  await new Promise(res => {
+                    let done = false;
+                    const fin = () => { if (!done) { done = true; res(); } };
+                    el.addEventListener('seeked', fin, {once: true});
+                    try { el.currentTime = t; } catch (_) { fin(); }
+                    setTimeout(fin, 260);
+                  });
+                  const f = drawFrame(el);
+                  frames.push(f.url); sums.push(f.sum);
+                }
+                try { el.currentTime = 0; await el.play(); } catch (_) {}
+              } else {
+                for (let i = 0; i < N; i++) {
+                  const f = drawFrame(el);
+                  frames.push(f.url); sums.push(f.sum);
+                  await sleep(Math.round(dur * 1000 / N));
+                }
               }
               const spread = Math.max(...sums) - Math.min(...sums);
               const distinct = new Set(sums).size;
-              if (spread > 800 && distinct >= 4) {
-                return JSON.stringify({name, frames, url: httpSrc, animated: true});
-              }
-              // 帧无差异：有直链视频就交给原生播放器循环，没有就换下一个元素重试
-              if (httpSrc && /\\.(mp4|mov|webm)(\\?|$)/i.test(httpSrc)) {
-                return JSON.stringify({name, frames: [frames[0]], url: httpSrc, animated: false, video: true});
+              if (spread > 500 && distinct >= 8) {
+                return JSON.stringify({name, frames, url: src, animated: true, loop: dur});
               }
               continue;
             }
@@ -243,7 +272,7 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
         return JSON.stringify({name, frames: [], url: '', animated: false});
         """
         guard let result = try? await webView.callAsyncJavaScript(
-                js, arguments: [:], in: nil, contentWorld: .page),
+                js, arguments: ["knownURL": knownURL], in: nil, contentWorld: .page),
               let json = result as? String,
               let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
         else { return nil }
@@ -257,7 +286,8 @@ final class WebHolder: NSObject, ObservableObject, WKNavigationDelegate {
             }
         }
         if name.isEmpty && frames.isEmpty && url.isEmpty { return nil }
-        return (name, frames, url, (obj["video"] as? Bool) ?? false)
+        let loop = (obj["loop"] as? NSNumber)?.doubleValue ?? 0
+        return (name, frames, url, (obj["video"] as? Bool) ?? false, loop)
     }
 }
 
@@ -274,6 +304,7 @@ final class AvatarStore: ObservableObject {
     @Published var videoURL: URL? = nil
     @Published var name: String = "Muse"
     private var lastKey = ""
+    private var lastSrc = ""
     private let cacheURL = FileManager.default
         .urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("avatar.png")
@@ -305,6 +336,7 @@ final class AvatarStore: ObservableObject {
         videoURL = nil
         name = "Muse"
         lastKey = ""
+        lastSrc = ""
         try? FileManager.default.removeItem(at: cacheURL)
         UserDefaults.standard.removeObject(forKey: "avatarNameV3")
     }
@@ -318,16 +350,18 @@ final class AvatarStore: ObservableObject {
     }
 
     func refresh(from web: WebHolder) async {
-        guard let probe = await web.probeIdentity() else { return }
+        guard let probe = await web.probeIdentity(knownURL: lastSrc) else { return }
         if Self.isPlausibleName(probe.name), probe.name != name {
             name = probe.name
             UserDefaults.standard.set(probe.name, forKey: "avatarNameV3")
         }
-        if probe.isVideo, let u = URL(string: probe.url), videoURL != u {
-            videoURL = u
+        if probe.isVideo, let u = URL(string: probe.url) {
+            if videoURL != u { videoURL = u }
+            lastSrc = probe.url
+            return  // 直链视频交给播放器无缝循环，不再采样
         }
         var frameData = probe.frames
-        if frameData.isEmpty, !probe.url.isEmpty, !probe.isVideo,
+        if frameData.isEmpty, !probe.url.isEmpty,
            let u = URL(string: probe.url),
            let (d, _) = try? await URLSession.shared.data(from: u),
            UIImage(data: d) != nil {
@@ -337,12 +371,19 @@ final class AvatarStore: ObservableObject {
         let key = "\(frameData.count)-\(first.count)-\(probe.url)"
         if key == lastKey, image != nil { return }
         lastKey = key
-        let imgs = frameData.compactMap { UIImage(data: $0) }
+        if !probe.url.isEmpty { lastSrc = probe.url }
+        // 预解码全部帧，播放时不边解码边掉帧
+        let imgs = frameData.compactMap { d -> UIImage? in
+            guard let img = UIImage(data: d) else { return nil }
+            let r = UIGraphicsImageRenderer(size: img.size)
+            return r.image { _ in img.draw(at: .zero) }
+        }
         guard !imgs.isEmpty else { return }
         if imgs.count > 1 {
-            // 16 帧采样（130ms/帧）直接循环，呼吸眨眼连续动
-            image = UIImage.animatedImage(with: imgs, duration: Double(imgs.count) * 0.13)
-            if !probe.isVideo { videoURL = nil }
+            // 60 帧完整循环，时长按原视频一个 loop，首尾相接无停顿
+            let dur = probe.loop > 0.5 ? probe.loop : Double(imgs.count) / 12.0
+            image = UIImage.animatedImage(with: imgs, duration: dur)
+            videoURL = nil
         } else {
             image = imgs[0]
         }
@@ -1049,34 +1090,70 @@ struct LoginView: View {
 
 struct AvatarVideoView: UIViewRepresentable {
     let url: URL
-    func makeUIView(context: Context) -> UIView {
-        let v = UIView()
-        let player = AVPlayer(url: url)
-        player.isMuted = true
-        let layer = AVPlayerLayer(player: player)
-        layer.videoGravity = .resizeAspectFill
-        v.layer.addSublayer(layer)
-        context.coordinator.player = player
-        context.coordinator.layer = layer
-        NotificationCenter.default.addObserver(
-            context.coordinator, selector: #selector(Coordinator.loop),
-            name: .AVPlayerItemDidPlayToEndTime, object: player.currentItem)
-        player.play()
+    var onFail: (() -> Void)? = nil
+
+    final class PlayerUIView: UIView {
+        let playerLayer = AVPlayerLayer()
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            playerLayer.videoGravity = .resizeAspectFill
+            layer.addSublayer(playerLayer)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            playerLayer.frame = bounds
+        }
+    }
+
+    func makeUIView(context: Context) -> PlayerUIView {
+        let v = PlayerUIView()
+        context.coordinator.attach(url: url, to: v, onFail: onFail)
         return v
     }
-    func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.layer?.frame = uiView.bounds
-        if context.coordinator.player?.timeControlStatus != .playing {
+    func updateUIView(_ uiView: PlayerUIView, context: Context) {
+        if context.coordinator.url != url {
+            context.coordinator.attach(url: url, to: uiView, onFail: onFail)
+        } else if context.coordinator.player?.timeControlStatus == .paused {
             context.coordinator.player?.play()
         }
     }
+    static func dismantleUIView(_ uiView: PlayerUIView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
+
     final class Coordinator {
-        var player: AVPlayer? = nil
-        var layer: AVPlayerLayer? = nil
-        @objc func loop() {
-            player?.seek(to: .zero)
-            player?.play()
+        var url: URL? = nil
+        var player: AVQueuePlayer? = nil
+        private var looper: AVPlayerLooper? = nil
+        private var statusObs: NSKeyValueObservation? = nil
+
+        func attach(url: URL, to view: PlayerUIView, onFail: (() -> Void)?) {
+            teardown()
+            self.url = url
+            let item = AVPlayerItem(url: url)
+            item.preferredForwardBufferDuration = 2
+            let q = AVQueuePlayer()
+            q.isMuted = true
+            q.actionAtItemEnd = .advance
+            // AVPlayerLooper 模板项无缝循环，首尾不黑不卡
+            looper = AVPlayerLooper(player: q, templateItem: item)
+            player = q
+            view.playerLayer.player = q
+            statusObs = item.observe(\.status, options: [.new]) { it, _ in
+                if it.status == .failed {
+                    DispatchQueue.main.async { onFail?() }
+                }
+            }
+            q.play()
+        }
+        func teardown() {
+            statusObs?.invalidate(); statusObs = nil
+            looper = nil
+            player?.pause()
+            player = nil
+            url = nil
         }
     }
 }
@@ -1085,13 +1162,14 @@ struct AvatarCircle: View {
     let image: UIImage?
     var videoURL: URL? = nil
     var size: CGFloat = 110
+    @State private var videoFailed = false
     var body: some View {
         ZStack {
             Circle().fill(LinearGradient(
                 colors: [Color.pink.opacity(0.55), Color.purple.opacity(0.55)],
                 startPoint: .topLeading, endPoint: .bottomTrailing))
-            if let videoURL {
-                AvatarVideoView(url: videoURL)
+            if let videoURL, !videoFailed {
+                AvatarVideoView(url: videoURL) { videoFailed = true }
                     .frame(width: size, height: size)
                     .clipShape(Circle())
             } else if let image {
@@ -1107,19 +1185,21 @@ struct AvatarCircle: View {
         }
         .frame(width: size, height: size)
         .overlay(Circle().stroke(Color.white, lineWidth: 3))
+        .onChange(of: videoURL) { _ in videoFailed = false }
     }
 }
 
 // MARK: - 聊天界面（全屏，头像悬浮固定，透明 dock）
 enum AppTab: String, CaseIterable {
     case chat = "聊天", spaces = "空间", feed = "动态", ideas = "想法", goals = "目标"
-    var icon: String {
+    var icon: String { icon(selected: true) }
+    func icon(selected: Bool) -> String {
         switch self {
-        case .chat: return "bubble.left.and.bubble.right.fill"
-        case .spaces: return "square.grid.2x2.fill"
-        case .feed: return "newspaper.fill"
-        case .ideas: return "lightbulb.fill"
-        case .goals: return "target"
+        case .chat: return selected ? "bubble.left.fill" : "bubble.left"
+        case .spaces: return selected ? "square.grid.2x2.fill" : "square.grid.2x2"
+        case .feed: return selected ? "newspaper.fill" : "newspaper"
+        case .ideas: return selected ? "lightbulb.fill" : "lightbulb"
+        case .goals: return selected ? "scope" : "target"
         }
     }
 }
@@ -1144,6 +1224,7 @@ struct ChatView: View {
     @State private var kbHeight: CGFloat = 0
     @State private var atBottom = true
     @FocusState private var inputFocused: Bool
+    @Namespace private var dockNS
 
     var body: some View {
         GeometryReader { geo in
@@ -1211,14 +1292,14 @@ struct ChatView: View {
                 .zIndex(6)
 
                 // 底部：输入框 + 透明 dock，整体随键盘丝滑上移
-                VStack(spacing: 0) {
+                VStack(spacing: 8) {
                     if tab == .chat { inputBar }
                     if kbHeight < 10 { dockBar }
                 }
                 .frame(maxHeight: .infinity, alignment: .bottom)
                 .padding(.bottom, kbHeight > 10
                          ? kbHeight + 6
-                         : max(geo.safeAreaInsets.bottom, 10))
+                         : max(geo.safeAreaInsets.bottom - 6, 6))
                 .zIndex(7)
 
                 if tab == .chat && !atBottom {
@@ -1333,36 +1414,63 @@ struct ChatView: View {
         }
     }
 
-    // 玻璃拟态超透 dock：几乎全透明、轻微模糊，记录从下方透出
+    // 液态玻璃 dock：超透明、细描边、柔和阴影，选中胶囊滑动
     private var dockBar: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 2) {
             ForEach(AppTab.allCases, id: \.self) { t in
+                let selected = tab == t
                 Button {
-                    withAnimation(.easeOut(duration: 0.2)) { tab = t }
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: t.icon)
-                            .font(.system(size: 20, weight: tab == t ? .bold : .regular))
-                        Text(t.rawValue).font(.system(size: 10, weight: tab == t ? .semibold : .regular))
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.78)) {
+                        tab = t
                     }
-                    .foregroundColor(tab == t ? .primary : .secondary)
+                } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: t.icon(selected: selected))
+                            .font(.system(size: 19,
+                                          weight: selected ? .semibold : .regular))
+                            .symbolRenderingMode(.hierarchical)
+                            .frame(height: 22)
+                        Text(t.rawValue)
+                            .font(.system(size: 10,
+                                          weight: selected ? .semibold : .medium))
+                    }
+                    .foregroundColor(selected ? .primary : .secondary.opacity(0.85))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
-                    .background(tab == t ? Color.primary.opacity(0.08) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 14))
+                    .frame(height: 46)
+                    .background {
+                        if selected {
+                            Capsule()
+                                .fill(Color.primary.opacity(0.09))
+                                .overlay(Capsule().stroke(
+                                    Color.white.opacity(0.35), lineWidth: 0.6))
+                                .matchedGeometryEffect(id: "dockPill", in: dockNS)
+                        }
+                    }
+                    .contentShape(Capsule())
                 }
+                .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 5)
+        .padding(.horizontal, 6).padding(.vertical, 5)
         .background {
-            RoundedRectangle(cornerRadius: 24)
+            Capsule()
                 .fill(.ultraThinMaterial)
-                .opacity(0.45)
-                .overlay(RoundedRectangle(cornerRadius: 24)
-                    .stroke(Color.white.opacity(0.22), lineWidth: 0.7))
-                .shadow(color: .black.opacity(0.08), radius: 12, y: 4)
+                .opacity(0.62)
+                .overlay(Capsule().fill(
+                    LinearGradient(colors: [.white.opacity(0.16),
+                                            .white.opacity(0.02)],
+                                   startPoint: .top, endPoint: .bottom)))
+                .overlay(Capsule().stroke(
+                    LinearGradient(colors: [.white.opacity(0.45),
+                                            .white.opacity(0.10),
+                                            .black.opacity(0.06)],
+                                   startPoint: .topLeading,
+                                   endPoint: .bottomTrailing),
+                    lineWidth: 0.7))
+                .shadow(color: .black.opacity(0.10), radius: 16, y: 6)
+                .shadow(color: .black.opacity(0.05), radius: 3, y: 1)
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 20)
     }
 
     @ViewBuilder
