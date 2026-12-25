@@ -989,7 +989,8 @@ final class MuseProtocolClient {
             var role = Self.entryRole(entry)
             if role != "user" && role != "assistant" {
                 // 纯 widget 条目角色可能不是 assistant，有卡就按助手消息显示
-                if Self.collectWidgets([entry]).isEmpty { continue }
+                if Self.collectWidgets([entry]).isEmpty
+                    && Self.collectMedia([entry]).isEmpty { continue }
                 role = "assistant"
             }
             // 子代理事件不进主对话框
@@ -1004,10 +1005,13 @@ final class MuseProtocolClient {
                 if !own.isEmpty {
                     rawText = own.map { "[[hatch_widget:\($0)]]" }.joined(separator: "\n")
                     own.forEach { referenced.insert($0) }
+                } else if !Self.collectMedia([entry]).isEmpty {
+                    rawText = ""
                 }
             }
             guard let rawText else { continue }
-            let text = Self.applyWidgets(rawText, widgets)
+            var text = Self.applyWidgets(rawText, widgets)
+            text = Self.appendMedia(text, Self.collectMedia([entry]))
             let mid = (entry["message_id"] as? String) ?? (entry["id"] as? String)
                 ?? UUID().uuidString
             if seen.contains(mid) { continue }
@@ -1106,6 +1110,10 @@ final class MuseProtocolClient {
             var reply = ""
             var bubble = ""
             var widgets: [String: MuseWidget] = [:]
+            var mediaItems: [MuseMediaItem] = []
+            func rendered(_ t: String) -> String {
+                Self.appendMedia(Self.applyWidgets(t, widgets), mediaItems)
+            }
             var sawDone = false
             var settleTimer: DispatchWorkItem? = nil
 
@@ -1123,7 +1131,7 @@ final class MuseProtocolClient {
                 settleTimer?.cancel()
                 let item = DispatchWorkItem {
                     if sawDone || !reply.isEmpty {
-                        finish(.success(Self.applyWidgets(reply, widgets)))
+                        finish(.success(rendered(reply)))
                     }
                 }
                 settleTimer = item
@@ -1133,6 +1141,10 @@ final class MuseProtocolClient {
             queue.async {
                 self.chatEventHandler = { ev in
                     for (k, v) in Self.collectWidgets([ev]) { widgets[k] = v }
+                    for item in Self.collectMedia([ev], excludeUserUploads: true)
+                    where !mediaItems.contains(where: { $0.source == item.source }) {
+                        mediaItems.append(item)
+                    }
                     let name = ((ev["event"] as? String)
                                 ?? (ev["event_name"] as? String) ?? "").lowercased()
                     let payload = ev["payload"] as? [String: Any]
@@ -1150,7 +1162,7 @@ final class MuseProtocolClient {
                         if reply.isEmpty {
                             finish(.failure(MuseProtoError.fallback(reason)))
                         } else {
-                            finish(.success(Self.applyWidgets(reply, widgets)))
+                            finish(.success(rendered(reply)))
                         }
                     case "delta.message_start":
                         bubble = ""
@@ -1170,7 +1182,7 @@ final class MuseProtocolClient {
                         }
                         reply += chunk
                         bubble += chunk
-                        onDelta(Self.applyWidgets(reply, widgets))
+                        onDelta(rendered(reply))
                         settleTimer?.cancel()
                     case "delta.message_done", "message.assistant":
                         let finalText = Self.extractText(ev["display_text"])
@@ -1178,9 +1190,10 @@ final class MuseProtocolClient {
                             ?? Self.extractText(payload?["content"])
                         if let finalText, finalText.count > reply.count {
                             reply = finalText
-                            onDelta(Self.applyWidgets(reply, widgets))
+                            onDelta(rendered(reply))
                         }
                         sawDone = true
+                        if !mediaItems.isEmpty { onDelta(rendered(reply)) }
                         scheduleSettle()
                     case "agent.status":
                         let code = Self.activityCode(payload)
@@ -1211,7 +1224,7 @@ final class MuseProtocolClient {
                 if reply.isEmpty {
                     finish(.failure(MuseProtoError.fallback("等回复超时")))
                 } else {
-                    finish(.success(Self.applyWidgets(reply, widgets)))
+                    finish(.success(rendered(reply)))
                 }
             }
         }
@@ -1226,6 +1239,143 @@ final class MuseProtocolClient {
             return fresh.text
         }
         throw MuseProtoError.fallback("没收到回复文本查看")
+    }
+
+    // MARK: 媒体附件收集（图片/视频/音频/文件）
+    struct MuseMediaItem { let kind: String; let name: String; let source: String }
+
+    static func mediaKind(source: String, mime: String?, type: String?) -> String {
+        let m = (mime ?? "").lowercased()
+        if m.hasPrefix("image/") { return "image" }
+        if m.hasPrefix("video/") { return "video" }
+        if m.hasPrefix("audio/") { return "audio" }
+        let clean = source.split(separator: "?").first.map(String.init) ?? source
+        let ext = (clean as NSString).pathExtension.lowercased()
+        if ["jpg","jpeg","png","webp","gif","heic","bmp","svg"].contains(ext) { return "image" }
+        if ["mp4","mov","m4v","webm","mkv"].contains(ext) { return "video" }
+        if ["mp3","m4a","wav","ogg","aac","flac"].contains(ext) { return "audio" }
+        let t = (type ?? "").lowercased()
+        if t.contains("image") || t == "media" { return "image" }
+        if t.contains("video") { return "video" }
+        if t.contains("audio") || t.contains("voice") { return "audio" }
+        return "file"
+    }
+
+    /// 递归收集结构化媒体字段（attachments/resources/images/files/media 等），
+    /// 正文里的 sandbox 链接由 UI 层分类渲染，这里不重复收。
+    static func collectMedia(_ roots: [Any], excludeUserUploads: Bool = false) -> [MuseMediaItem] {
+        var out: [MuseMediaItem] = []
+        var seen = Set<String>()
+        func push(kind: String, name: String, source: String) {
+            let src = source.trimmingCharacters(in: .whitespaces)
+            guard !src.isEmpty, out.count < 24 else { return }
+            if excludeUserUploads,
+               src.lowercased().contains("workspace/user/files/") { return }
+            let key = src.hasPrefix("data:") ? "data:\(src.count)-\(src.prefix(64))" : src
+            guard seen.insert(key).inserted else { return }
+            let fallback = (src.split(separator: "?").first.map(String.init) ?? src)
+            let nm = name.isEmpty ? (fallback as NSString).lastPathComponent : name
+            out.append(MuseMediaItem(kind: kind,
+                                     name: nm.isEmpty ? "附件" : nm, source: src))
+        }
+        func str(_ d: [String: Any], _ keys: [String]) -> String? {
+            for k in keys {
+                if let v = d[k] as? String,
+                   !v.trimmingCharacters(in: .whitespaces).isEmpty { return v }
+                if let sub = d[k] as? [String: Any],
+                   let v = sub["url"] as? String, !v.isEmpty { return v }
+            }
+            return nil
+        }
+        func scan(_ v: Any, depth: Int) {
+            if depth > 10 || out.count >= 24 { return }
+            if let arr = v as? [Any] {
+                for item in arr { scan(item, depth: depth + 1) }
+                return
+            }
+            guard let d = v as? [String: Any] else { return }
+            let type = str(d, ["type", "kind"]) ?? ""
+            // 候选卡等 widget 的图片不算附件，避免和候选网格重复
+            if type.lowercased() == "image_options" || d["widget_id"] != nil { return }
+            let mime = str(d, ["mime_type", "media_type", "content_type", "mimeType"])
+            let name = str(d, ["filename", "file_name", "name", "title", "alt", "label"]) ?? ""
+            // metadata.file_paths（工具产物）
+            if let meta = d["metadata"] as? [String: Any],
+               let paths = meta["file_paths"] as? [String] {
+                for path in paths {
+                    push(kind: mediaKind(source: path, mime: nil,
+                                         type: str(meta, ["file_type"])),
+                         name: "", source: path)
+                }
+            }
+            if let paths = d["media_paths"] as? [String] {
+                for path in paths {
+                    push(kind: mediaKind(source: path, mime: mime, type: type),
+                         name: "", source: path)
+                }
+            }
+            var handled = false
+            if let b64 = str(d, ["data_base64", "b64_json", "base64"]) {
+                let src = b64.hasPrefix("data:") ? b64
+                    : "data:\(mime ?? "image/png");base64,\(b64)"
+                push(kind: mediaKind(source: src, mime: mime, type: type),
+                     name: name, source: src)
+                handled = true
+            }
+            if !handled,
+               let url = str(d, ["url", "image_url", "data_url", "href", "src", "uri",
+                                  "file_url", "download_url", "media_url", "video_url",
+                                  "audio_url"]) {
+                let kind = mediaKind(source: url, mime: mime, type: type)
+                let mediaTyped = ["image","image_url","video","audio","file","file_ref",
+                                  "attachment","artifact","media"].contains(type.lowercased())
+                if url.hasPrefix("data:") || url.hasPrefix("sandbox://")
+                    || url.contains("/fs/raw/") || url.contains("/media/raw/")
+                    || url.hasPrefix("workspace/") || url.hasPrefix("/home/")
+                    || (url.hasPrefix("http") && (mediaTyped || kind != "file")) {
+                    push(kind: kind, name: name, source: url)
+                    handled = true
+                }
+            }
+            if !handled,
+               let path = str(d, ["path", "file_path", "fs_path", "local_path",
+                                   "relative_path", "image_path", "media_path",
+                                   "video_path", "audio_path", "output_path"]) {
+                let kind = mediaKind(source: path, mime: mime, type: type)
+                let mediaTyped = ["image","video","audio","file","file_ref",
+                                  "attachment","artifact","media"].contains(type.lowercased())
+                if mediaTyped || kind != "file" || path.hasPrefix("workspace/")
+                    || path.hasPrefix("sandbox://") || path.contains("/fs/raw/") {
+                    push(kind: kind, name: name, source: path)
+                    handled = true
+                }
+            }
+            if !handled, let variants = d["variants"] as? [String: Any],
+               let u = str(variants, ["original", "thumbnail"]), u.hasPrefix("http") {
+                push(kind: mediaKind(source: u, mime: mime, type: type),
+                     name: name, source: u)
+            }
+            for (k, val) in d where k != "text" && k != "display_text"
+                && k != "widgets" && k != "presentations" {
+                scan(val, depth: depth + 1)
+            }
+        }
+        for r in roots { scan(r, depth: 0) }
+        return out
+    }
+
+    /// 把媒体拼成 UI 标记块附在正文后（正文已含同源链接的不重复）。
+    static func appendMedia(_ text: String, _ items: [MuseMediaItem]) -> String {
+        let fresh = items.filter { item in
+            !text.contains(item.source)
+                && !text.contains((item.source as NSString).lastPathComponent)
+        }
+        guard !fresh.isEmpty else { return text }
+        let block = "[[muse_media]]\n"
+            + fresh.map { "\($0.kind)\t\($0.name.replacingOccurrences(of: "\t", with: " "))\t\($0.source)" }
+                .joined(separator: "\n")
+            + "\n[[/muse_media]]"
+        return text.isEmpty ? block : text + "\n\n" + block
     }
 
     // MARK: widget（选项 / 头像候选图 / 文本 / 占位）

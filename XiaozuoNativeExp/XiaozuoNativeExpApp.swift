@@ -1,4 +1,4 @@
-// 小左 v0.3.2 — 大头像140+连接静默稳定+任务提示+头像候选卡
+// 小左 v0.3.3 — 媒体内联预览（图/视频/音频）+大头像+静默连接+任务提示+候选卡
 // 打开自动连接、断线自动重连；浏览器/分屏/开关等第三方痕迹全部隐藏。
 // 头像同步：上游叠号同款思路——从官方页面头像元素
 // ([data-hatch-avatar-host] video/img) 提取画面帧，定时+回前台刷新。
@@ -6,6 +6,7 @@ import SwiftUI
 import WebKit
 import UIKit
 import AVFoundation
+import AVKit
 import PhotosUI
 import Speech
 
@@ -725,6 +726,38 @@ final class ChatModel: ObservableObject {
     func fetchFile(_ relPath: String) async -> Data? {
         guard let client else { return nil }
         return try? await client.fetchRaw(relPath: relPath)
+    }
+
+    /// 媒体源 -> 本地文件（缓存）：http 直下、data 解码、其余经 /fs/raw/ 拉取。
+    func mediaFile(source: String, name: String) async -> URL? {
+        var src = source.trimmingCharacters(in: .whitespaces)
+        if src.hasPrefix("sandbox://") { src = String(src.dropFirst("sandbox://".count)) }
+        let ext = (name as NSString).pathExtension.isEmpty
+            ? ((src.split(separator: "?").first.map(String.init) ?? src) as NSString).pathExtension
+            : (name as NSString).pathExtension
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("media", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let key = String(abs(src.hashValue), radix: 16)
+        let file = dir.appendingPathComponent(ext.isEmpty ? key : "\(key).\(ext)")
+        if FileManager.default.fileExists(atPath: file.path) { return file }
+        let data: Data?
+        if src.hasPrefix("data:"), let comma = src.firstIndex(of: ",") {
+            data = Data(base64Encoded: String(src[src.index(after: comma)...]))
+        } else if src.hasPrefix("http"), let u = URL(string: src) {
+            data = try? await URLSession.shared.data(from: u).0
+        } else {
+            var rel = src
+            if let r = rel.range(of: "/fs/raw/") { rel = String(rel[r.upperBound...]) }
+            if let r = rel.range(of: "/media/raw/") { rel = String(rel[r.upperBound...]) }
+            if rel.hasPrefix("/home/hatch/") { rel = String(rel.dropFirst("/home/hatch/".count)) }
+            if rel.hasPrefix("/") { rel = String(rel.dropFirst()) }
+            if !rel.hasPrefix("workspace/") { rel = "workspace/" + rel }
+            data = await fetchFile(rel)
+        }
+        guard let data, !data.isEmpty else { return nil }
+        try? data.write(to: file)
+        return file
     }
 
     func send(imageJPEG: Data? = nil) {
@@ -1623,6 +1656,7 @@ struct MessageRow: View {
         case text(String)
         case options([String])
         case imageOptions([(label: String, source: String)])
+        case media(kind: String, name: String, source: String)
         case placeholder
         case image(String, String)   // alt, url/path
         case file(String, String)    // name, path
@@ -1632,7 +1666,21 @@ struct MessageRow: View {
         var out: [Segment] = []
         var rest = message.text
         while !rest.isEmpty {
-            if let s = rest.range(of: "[[muse_image_options]]"),
+            if let s = rest.range(of: "[[muse_media]]"),
+               let e = rest.range(of: "[[/muse_media]]", range: s.upperBound..<rest.endIndex) {
+                let before = String(rest[..<s.lowerBound])
+                out.append(contentsOf: textSegments(before))
+                let body = String(rest[s.upperBound..<e.lowerBound])
+                for line in body.split(separator: "\n") {
+                    let parts = line.split(separator: "\t", maxSplits: 2)
+                    if parts.count == 3 {
+                        out.append(.media(kind: String(parts[0]),
+                                          name: String(parts[1]),
+                                          source: String(parts[2])))
+                    }
+                }
+                rest = String(rest[e.upperBound...])
+            } else if let s = rest.range(of: "[[muse_image_options]]"),
                let e = rest.range(of: "[[/muse_image_options]]", range: s.upperBound..<rest.endIndex) {
                 let before = String(rest[..<s.lowerBound])
                 out.append(contentsOf: textSegments(before))
@@ -1683,8 +1731,8 @@ struct MessageRow: View {
             }
             let inner = String(text[m])
             let alt = inner.dropFirst(2).prefix { $0 != "]" }
-            let url = inner.split(separator: "(").last?.dropLast() ?? ""
-            out.append(.image(String(alt), String(url)))
+            let url = String(inner.split(separator: "(").last?.dropLast() ?? "")
+            out.append(mediaSegment(name: String(alt), source: url))
             text = String(text[m.upperBound...])
         }
         // sandbox:// 文件链接
@@ -1698,25 +1746,30 @@ struct MessageRow: View {
             let path = String(link.dropFirst("sandbox://".count))
             let name = (path as NSString).lastPathComponent
             let ext = (name as NSString).pathExtension.lowercased()
-            if ["jpg", "jpeg", "png", "webp", "gif"].contains(ext) {
-                out.append(.image(name, path))
-            } else {
-                out.append(.file(name, path))
-            }
+            _ = ext
+            out.append(mediaSegment(name: name, source: path))
             text = String(text[m.upperBound...])
         }
         let tail = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if !tail.isEmpty {
             // 整段就是一个文件名 -> 文件卡片
-            let exts = ["md", "txt", "pdf", "zip", "mp3", "mp4", "mov", "docx", "xlsx", "pptx"]
+            let exts = ["md", "txt", "pdf", "zip", "mp3", "m4a", "wav", "mp4", "mov",
+                        "m4v", "webm", "jpg", "jpeg", "png", "webp", "gif",
+                        "docx", "xlsx", "pptx"]
             let ext = (tail as NSString).pathExtension.lowercased()
             if !tail.contains(" ") && !tail.contains("\n") && exts.contains(ext) {
-                out.append(.file(tail, tail))
+                out.append(mediaSegment(name: tail, source: tail))
             } else {
                 out.append(.text(tail))
             }
         }
         return out
+    }
+
+    private func mediaSegment(name: String, source: String) -> Segment {
+        let kind = MuseProtocolClient.mediaKind(source: source, mime: nil, type: nil)
+        let nm = name.isEmpty ? (source as NSString).lastPathComponent : name
+        return .media(kind: kind, name: nm, source: source)
     }
 
     @ViewBuilder
@@ -1758,11 +1811,10 @@ struct MessageRow: View {
             .padding(.horizontal, 14).padding(.vertical, 12)
             .background(Color(.secondarySystemBackground),
                         in: RoundedRectangle(cornerRadius: 16))
+        case .media(let kind, let name, let source):
+            MediaView(kind: kind, name: name, source: source, chat: chat)
         case .image(let alt, let url):
-            RemoteImageView(source: url, chat: chat)
-                .frame(maxWidth: 260)
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-                .accessibilityLabel(alt)
+            MediaView(kind: "image", name: alt, source: url, chat: chat)
         case .file(let name, let path):
             Button {
                 Task {
@@ -1855,11 +1907,24 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct RemoteImageView: View {
     let source: String
     @ObservedObject var chat: ChatModel
+    var name: String = ""
     @State private var image: UIImage? = nil
+    @State private var failed = false
+    @State private var attempt = 0
     var body: some View {
         Group {
             if let image {
                 Image(uiImage: image).resizable().scaledToFit()
+            } else if failed {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color(.secondarySystemBackground))
+                    .frame(height: 160)
+                    .overlay(VStack(spacing: 8) {
+                        Image(systemName: "photo").foregroundColor(.secondary)
+                        Text("图片加载失败").font(.caption).foregroundColor(.secondary)
+                        Button("重试") { attempt += 1 }
+                            .font(.caption.weight(.semibold))
+                    })
             } else {
                 RoundedRectangle(cornerRadius: 16)
                     .fill(Color(.secondarySystemBackground))
@@ -1867,23 +1932,287 @@ struct RemoteImageView: View {
                     .overlay(ProgressView())
             }
         }
-        .task {
-            var src = source.trimmingCharacters(in: .whitespaces)
-            if src.hasPrefix("sandbox://") { src = String(src.dropFirst("sandbox://".count)) }
-            if src.hasPrefix("data:"), let comma = src.firstIndex(of: ","),
-               let d = Data(base64Encoded: String(src[src.index(after: comma)...])) {
-                image = UIImage(data: d)
-            } else if src.hasPrefix("http"), let u = URL(string: src),
-                      let (d, _) = try? await URLSession.shared.data(from: u) {
-                image = UIImage(data: d)
+        .task(id: attempt) {
+            failed = false
+            if let file = await chat.mediaFile(source: source,
+                                               name: name.isEmpty ? "image.jpg" : name),
+               let d = try? Data(contentsOf: file),
+               let img = UIImage(data: d) {
+                image = img
             } else {
-                var rel = src
-                if rel.hasPrefix("/fs/raw/") { rel = String(rel.dropFirst("/fs/raw/".count)) }
-                if rel.hasPrefix("/") { rel = String(rel.dropFirst()) }
-                if !rel.hasPrefix("workspace/") { rel = "workspace/" + rel }
-                if let d = await chat.fetchFile(rel) { image = UIImage(data: d) }
+                failed = true
             }
         }
+    }
+}
+
+/// 消息媒体：图片内联预览点按全屏、视频封面点按播放、音频内联播放、文件卡。
+struct MediaView: View {
+    let kind: String
+    let name: String
+    let source: String
+    @ObservedObject var chat: ChatModel
+    @State private var showFull = false
+    @State private var shareItem: ShareItem? = nil
+
+    var body: some View {
+        Group {
+            switch kind {
+            case "image":
+                RemoteImageView(source: source, chat: chat, name: name)
+                    .frame(maxWidth: 280)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .onTapGesture { showFull = true }
+                    .contextMenu {
+                        Button {
+                            Task {
+                                if let f = await chat.mediaFile(source: source, name: name) {
+                                    shareItem = ShareItem(url: f)
+                                }
+                            }
+                        } label: { Label("保存 / 分享", systemImage: "square.and.arrow.up") }
+                    }
+            case "video":
+                VideoMediaView(name: name, source: source, chat: chat)
+            case "audio":
+                AudioMediaView(name: name, source: source, chat: chat)
+            default:
+                Button {
+                    Task {
+                        if let f = await chat.mediaFile(source: source, name: name) {
+                            shareItem = ShareItem(url: f)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "doc.fill")
+                            .font(.title3).foregroundColor(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(name).font(.subheadline).lineLimit(1)
+                            Text(((name as NSString).pathExtension).uppercased())
+                                .font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 12)
+                    .background(Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 16))
+                }
+                .foregroundColor(.primary)
+            }
+        }
+        .fullScreenCover(isPresented: $showFull) {
+            FullImageView(source: source, name: name, chat: chat)
+        }
+        .sheet(item: $shareItem) { item in ShareSheet(items: [item.url]) }
+    }
+}
+
+struct FullImageView: View {
+    let source: String
+    let name: String
+    @ObservedObject var chat: ChatModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var shareItem: ShareItem? = nil
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            RemoteImageView(source: source, chat: chat, name: name)
+                .scaleEffect(scale)
+                .gesture(MagnificationGesture()
+                    .onChanged { scale = max(1, min(5, lastScale * $0)) }
+                    .onEnded { _ in lastScale = scale })
+                .onTapGesture(count: 2) {
+                    withAnimation { scale = scale > 1 ? 1 : 2.5; lastScale = scale }
+                }
+            VStack {
+                HStack {
+                    Button { dismiss() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    Spacer()
+                    Button {
+                        Task {
+                            if let f = await chat.mediaFile(source: source, name: name) {
+                                shareItem = ShareItem(url: f)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.white)
+                            .frame(width: 36, height: 36)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                }
+                .padding(.horizontal, 16).padding(.top, 10)
+                Spacer()
+            }
+        }
+        .sheet(item: $shareItem) { item in ShareSheet(items: [item.url]) }
+    }
+}
+
+struct VideoMediaView: View {
+    let name: String
+    let source: String
+    @ObservedObject var chat: ChatModel
+    @State private var fileURL: URL? = nil
+    @State private var cover: UIImage? = nil
+    @State private var failed = false
+    @State private var loading = false
+    @State private var playing = false
+    @State private var attempt = 0
+
+    var body: some View {
+        ZStack {
+            if playing, let fileURL {
+                VideoPlayer(player: AVPlayer(url: fileURL))
+                    .frame(width: 300, height: 200)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+            } else {
+                Group {
+                    if let cover {
+                        Image(uiImage: cover).resizable().scaledToFill()
+                    } else {
+                        RoundedRectangle(cornerRadius: 16)
+                            .fill(Color(.secondarySystemBackground))
+                    }
+                }
+                .frame(width: 300, height: 200)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                VStack(spacing: 8) {
+                    if loading {
+                        ProgressView()
+                    } else if failed {
+                        Image(systemName: "exclamationmark.triangle")
+                            .foregroundColor(.secondary)
+                        Text("视频加载失败，点按重试")
+                            .font(.caption).foregroundColor(.secondary)
+                    } else {
+                        Image(systemName: "play.circle.fill")
+                            .font(.system(size: 54))
+                            .foregroundColor(.white)
+                            .shadow(radius: 6)
+                    }
+                    Text(name).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                }
+                .padding(10)
+            }
+        }
+        .onTapGesture {
+            if failed { attempt += 1 }
+            else if fileURL != nil { playing = true }
+        }
+        .task(id: attempt) { await load() }
+    }
+
+    private func load() async {
+        loading = true
+        failed = false
+        // http 直链可直接流式播放，不必整段下载
+        if source.hasPrefix("http"), let u = URL(string: source) {
+            fileURL = u
+            cover = await Self.coverImage(u)
+            loading = false
+            return
+        }
+        guard let f = await chat.mediaFile(source: source, name: name) else {
+            loading = false
+            failed = true
+            return
+        }
+        fileURL = f
+        cover = await Self.coverImage(f)
+        loading = false
+    }
+
+    private static func coverImage(_ url: URL) async -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: 600, height: 400)
+        guard let cg = try? await gen.image(at: CMTime(seconds: 0.5, preferredTimescale: 600)).image
+        else { return nil }
+        return UIImage(cgImage: cg)
+    }
+}
+
+struct AudioMediaView: View {
+    let name: String
+    let source: String
+    @ObservedObject var chat: ChatModel
+    @State private var player: AVAudioPlayer? = nil
+    @State private var playing = false
+    @State private var failed = false
+    @State private var progress: Double = 0
+    @State private var timer: Timer? = nil
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button { toggle() } label: {
+                Image(systemName: failed ? "exclamationmark.circle.fill"
+                      : (playing ? "pause.circle.fill" : "play.circle.fill"))
+                    .font(.system(size: 38))
+                    .foregroundColor(failed ? .red : .primary)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(failed ? "音频加载失败，点按重试" : name)
+                    .font(.subheadline).lineLimit(1)
+                ProgressView(value: progress)
+                    .frame(width: 180)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .background(Color(.secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 16))
+        .onDisappear { stop() }
+    }
+
+    private func toggle() {
+        if playing { stop(); return }
+        Task {
+            failed = false
+            let url: URL?
+            if source.hasPrefix("http") { url = URL(string: source) }
+            else { url = await chat.mediaFile(source: source, name: name) }
+            guard let url else { failed = true; return }
+            do {
+                try AVAudioSession.sharedInstance().setCategory(.playback)
+                try AVAudioSession.sharedInstance().setActive(true)
+                if url.isFileURL {
+                    player = try AVAudioPlayer(contentsOf: url)
+                } else {
+                    let (d, _) = try await URLSession.shared.data(from: url)
+                    player = try AVAudioPlayer(data: d)
+                }
+                player?.play()
+                playing = true
+                timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+                    Task { @MainActor in
+                        guard let player else { return }
+                        progress = player.duration > 0
+                            ? player.currentTime / player.duration : 0
+                        if !player.isPlaying && progress >= 0.99 { stop() }
+                    }
+                }
+            } catch {
+                failed = true
+            }
+        }
+    }
+
+    private func stop() {
+        player?.pause()
+        playing = false
+        timer?.invalidate()
+        timer = nil
     }
 }
 
