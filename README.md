@@ -3,6 +3,19 @@
 独立实验工程，不覆盖主力「小左窗口」：bundle id `com.xiaozuo.nativeexp`，显示名「小左实验版」。
 形态：分屏 + 台前调度都要；不要额度、不要视频窗口。背景见 `~/workspace/native-protocol-research/REPORT.md`。
 
+
+## 单账号与专属图标（老板 2026-12-26 要求）
+
+- **只需登录一个账号**：实验版只有一个固定 UUID 的隔离 WKWebsiteDataStore，
+  聊天网页回退与上半区浏览器共用同一容器/登录态；没有号1/号2/号3、
+  没有多账号切换 UI 或逻辑。换账号只能在网页里退出后重新登录。
+- **专属图标**：深色底 + 粉色「左」字 + 右上角 EXP 标签 + 右下角实验烧瓶，
+  与主力版「小左窗口」的蓝紫粉渐变 + 白色四角火花官方风图标明显区分，
+  桌面上一眼能分。图标已接入 `Assets.xcassets/AppIcon.appiconset`
+  （含 1024x1024 无透明 PNG 与各 iPhone 尺寸），`project.yml` 的
+  `ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon` 与 `Info.plist` 的
+  `CFBundleIcons` 已对齐。
+
 ## 路线选择：纯 Swift（不用 Rust 静态库）
 
 二期评估后选纯 Swift 自写，理由：

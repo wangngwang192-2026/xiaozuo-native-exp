@@ -65,7 +65,7 @@ final class BrowserController: NSObject, ObservableObject, WKNavigationDelegate 
 
     override init() {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()   // 浏览器登录态与聊天隔离容器分开
+        cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "E7A1B2C3-0000-4000-8000-000000000001")!)  // 单账号：与聊天共用同一隔离容器，只需登录一个账号
         cfg.allowsInlineMediaPlayback = true
         webView = WKWebView(frame: .zero, configuration: cfg)
         super.init()
@@ -279,7 +279,7 @@ final class ChatModel: ObservableObject {
     }
 }
 
-/// 聊天网页回退：独立隔离容器，与浏览器、与主力版互不串号。
+/// 聊天网页回退：单账号隔离容器（与浏览器共用同一登录态），与主力版互不串号；无多账号切换。
 final class ChatWebHolder {
     let webView: WKWebView
     init() {
