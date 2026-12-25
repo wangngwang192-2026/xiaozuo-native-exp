@@ -1,6 +1,6 @@
-// 小左实验版 (XiaozuoNativeExp) v0.1.0-exp
-// 第一期：分屏（上浏览器/下对话框）+ 台前调度式侧边窗口 + 大头像状态机
-//         + 浏览器指令队列执行器 + 原生协议聊天界面开关（传输层未接通，网页回退）
+// 小左实验版 (XiaozuoNativeExp) v0.2.0
+// 分屏（上浏览器/下对话框）+ 台前调度式侧边窗口 + 大头像状态机
+// + 浏览器指令队列执行器 + 原生协议直连（纯 Swift Noise_XX，失败自动回退网页）
 // 不含额度、不含视频窗口。独立 bundle id，不覆盖主力「小左窗口」。
 import SwiftUI
 import WebKit
@@ -136,45 +136,146 @@ struct WebViewRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {}
 }
 
-// MARK: - 聊天：网页回退 + 原生协议界面开关
-protocol NativeChatTransport {
-    /// 二期由 Rust 协议核心实现：auth/check→lease→token→Noise→chat/stream。
-    /// 一期未接通，返回 nil 触发网页回退，绝不假装已连。
-    func send(_ text: String, onDelta: @escaping (String) -> Void) -> Bool
-}
-struct UnconnectedTransport: NativeChatTransport {
-    func send(_ text: String, onDelta: @escaping (String) -> Void) -> Bool { false }
-}
-
+// MARK: - 聊天：网页回退 + 原生协议直连
 struct ChatMessage: Identifiable {
     let id = UUID(); let mine: Bool; var text: String
 }
 
+@MainActor
 final class ChatModel: ObservableObject {
     @Published var nativeMode = false          // 原生协议界面开关
     @Published var messages: [ChatMessage] = []
     @Published var input = ""
-    var transport: NativeChatTransport = UnconnectedTransport()
+    @Published var nativeStatus = "未连接"
+    @Published var connecting = false
+    @Published var sessions: [MuseSessionInfo] = []
+    @Published var selectedSessionId: String? = nil
+    @Published var fallbackReason: String? = nil   // 回退网页时在网页上方明示原因
     var avatar: AvatarStateMachine? = nil
+    var cookieProvider: (() async -> String)? = nil
+    private var client: MuseProtocolClient? = nil
+    private var sending = false
+
+    func setNativeMode(_ on: Bool) {
+        nativeMode = on
+        if on {
+            fallbackReason = nil
+            Task { await connectNative() }
+        } else {
+            client?.disconnect()
+            client = nil
+            nativeStatus = "未连接"
+        }
+    }
+
+    private func fallbackToWeb(_ reason: String) {
+        client?.disconnect()
+        client = nil
+        connecting = false
+        nativeMode = false
+        nativeStatus = "未连接"
+        fallbackReason = reason
+        avatar?.set(.idle)
+    }
+
+    func connectNative() async {
+        guard !connecting else { return }
+        connecting = true
+        nativeStatus = "连接中…（验登录、租 VM、Noise 握手）"
+        let cookie = await cookieProvider?() ?? ""
+        let c = MuseProtocolClient(cookieHeader: cookie)
+        do {
+            try await c.connect()
+            client = c
+            nativeStatus = "已连接（原生协议）"
+            connecting = false
+            await refreshSessions()
+            if let first = sessions.first {
+                await selectSession(first.id)
+            } else {
+                await loadHistory()
+            }
+        } catch {
+            fallbackToWeb(error.localizedDescription)
+        }
+    }
+
+    func refreshSessions() async {
+        guard let client else { return }
+        if let list = try? await client.sessionList() {
+            sessions = list
+        }
+    }
+
+    func selectSession(_ id: String) async {
+        selectedSessionId = id
+        await loadHistory()
+    }
+
+    func newSession() async {
+        guard let client else { return }
+        do {
+            let id = try await client.startSession()
+            await refreshSessions()
+            selectedSessionId = id
+            messages = []
+            nativeStatus = "已连接（原生协议）· 新会话"
+        } catch {
+            fallbackToWeb(error.localizedDescription)
+        }
+    }
+
+    func loadHistory() async {
+        guard let client else { return }
+        do {
+            let hist = try await client.history(sessionId: selectedSessionId, limit: 30)
+            messages = hist.map { ChatMessage(mine: $0.mine, text: $0.text) }
+        } catch {
+            nativeStatus = "已连接，但拉历史失败：\(error.localizedDescription)"
+        }
+    }
 
     func send() {
         let t = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        input = ""
-        messages.append(ChatMessage(mine: true, text: t))
-        avatar?.set(.working)
-        var reply = ChatMessage(mine: false, text: "")
-        messages.append(reply)
-        let idx = messages.count - 1
-        let ok = transport.send(t) { [weak self] delta in
-            guard let self else { return }
-            self.messages[idx].text += delta
+        guard !t.isEmpty, !sending else { return }
+        guard let client else {
+            fallbackToWeb("原生连接未建立，已回退网页版")
+            return
         }
-        if !ok {
-            messages[idx].text = "原生协议传输层一期未接通（Rust 核心裁剪中）。关掉右上角开关可切回网页版聊天，不影响使用。"
+        input = ""
+        sending = true
+        messages.append(ChatMessage(mine: true, text: t))
+        messages.append(ChatMessage(mine: false, text: "…"))
+        let idx = messages.count - 1
+        avatar?.set(.working)
+        nativeStatus = "已连接（原生协议）· 等回复…"
+        let sid = selectedSessionId
+        Task {
+            do {
+                let final = try await client.sendChat(
+                    text: t, sessionId: sid,
+                    onDelta: { [weak self] cumulative in
+                        Task { @MainActor in
+                            guard let self, idx < self.messages.count else { return }
+                            self.messages[idx].text = cumulative
+                        }
+                    },
+                    onStatus: { [weak self] code in
+                        Task { @MainActor in
+                            self?.nativeStatus = "已连接（原生协议）· \(code)"
+                        }
+                    })
+                if idx < messages.count { messages[idx].text = final }
+                nativeStatus = "已连接（原生协议）"
+            } catch {
+                if idx < messages.count {
+                    messages[idx].text = "原生发送失败：\(error.localizedDescription)"
+                }
+                fallbackToWeb(error.localizedDescription)
+            }
+            sending = false
             avatar?.set(.idle)
         }
-        _ = reply
     }
 }
 
@@ -189,6 +290,18 @@ final class ChatWebHolder {
         cfg.allowsInlineMediaPlayback = true
         webView = WKWebView(frame: .zero, configuration: cfg)
         webView.load(URLRequest(url: URL(string: "https://muse.ai")!))
+    }
+
+    /// 从隔离容器取 muse.ai 的 Cookie 头（只进内存、只发 muse.ai，不写日志）。
+    func cookieHeader() async -> String {
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            store.getAllCookies { cont.resume(returning: $0) }
+        }
+        return cookies
+            .filter { $0.domain == "muse.ai" || $0.domain.hasSuffix(".muse.ai") }
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
     }
 }
 
@@ -215,7 +328,10 @@ struct ContentView: View {
             dock
         }
         .background(Color(.systemGroupedBackground))
-        .onAppear { chat.avatar = avatar }
+        .onAppear {
+            chat.avatar = avatar
+            chat.cookieProvider = { await chatWeb.cookieHeader() }
+        }
     }
 
     // 顶部大头像（状态机驱动；原生头像素材接入点）
@@ -383,10 +499,13 @@ struct ContentView: View {
     func chatPane(full: Bool) -> some View {
         VStack(spacing: 0) {
             HStack {
-                Text(chat.nativeMode ? "对话框 · 原生协议（实验）" : "对话框 · 网页版")
+                Text(chat.nativeMode ? "对话框 · 原生协议" : "对话框 · 网页版")
                     .font(.subheadline).bold()
                 Spacer()
-                Toggle("原生", isOn: $chat.nativeMode).labelsHidden()
+                Toggle("原生", isOn: Binding(
+                    get: { chat.nativeMode },
+                    set: { chat.setNativeMode($0) }
+                )).labelsHidden()
                 Button {
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
                         fullscreen = full ? nil : .chat
@@ -399,6 +518,37 @@ struct ContentView: View {
             }
             .padding(8)
             if chat.nativeMode {
+                // 状态行：连接中/已连/失败原因都在这明示，不假装
+                HStack(spacing: 6) {
+                    Circle().fill(chat.connecting ? Color.orange : Color.green)
+                        .frame(width: 8, height: 8)
+                    Text(chat.nativeStatus).font(.caption).foregroundColor(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("刷新会话") { Task { await chat.refreshSessions() } }
+                        .font(.caption)
+                    Button("新会话") { Task { await chat.newSession() } }
+                        .font(.caption)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 4)
+                if !chat.sessions.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(chat.sessions) { sess in
+                                Button(sess.title) {
+                                    Task { await chat.selectSession(sess.id) }
+                                }
+                                .font(.caption)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(chat.selectedSessionId == sess.id
+                                            ? Color.accentColor.opacity(0.25)
+                                            : Color(.secondarySystemBackground))
+                                .clipShape(Capsule())
+                            }
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 4)
+                    }
+                }
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
@@ -418,6 +568,9 @@ struct ContentView: View {
                     .onChange(of: chat.messages.count) { _ in
                         if let last = chat.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
                     }
+                    .onChange(of: chat.messages.last?.text) { _ in
+                        if let last = chat.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
                 }
                 HStack(spacing: 8) {
                     TextField("跟小左说…", text: $chat.input, axis: .vertical)
@@ -426,10 +579,22 @@ struct ContentView: View {
                             avatar.set(v.isEmpty ? .idle : .listening)
                         }
                     Button("发送") { chat.send() }
-                        .disabled(chat.input.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(chat.input.trimmingCharacters(in: .whitespaces).isEmpty
+                                  || chat.connecting)
                 }
                 .padding(8)
             } else {
+                if let reason = chat.fallbackReason {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                        Text(reason).font(.caption).foregroundColor(.secondary)
+                        Spacer()
+                        Button("知道了") { chat.fallbackReason = nil }.font(.caption)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.12))
+                }
                 WebViewRepresentable(webView: chatWeb.webView)
             }
         }

@@ -1,46 +1,112 @@
-# 小左实验版（XiaozuoNativeExp）v0.1.0-exp · 第一期
+# 小左实验版（XiaozuoNativeExp）v0.2.0 · 第二期原生协议接通
 
 独立实验工程，不覆盖主力「小左窗口」：bundle id `com.xiaozuo.nativeexp`，显示名「小左实验版」。
 形态：分屏 + 台前调度都要；不要额度、不要视频窗口。背景见 `~/workspace/native-protocol-research/REPORT.md`。
 
-## 已实现（一期，代码已写，未真机验证）
+## 路线选择：纯 Swift（不用 Rust 静态库）
 
-- **分屏**：上浏览器（本地 WKWebView，地址栏/后退/前进/刷新，老板手指直接操控）下对话框；中间分隔条拖动调比例（15%–85%）；浏览器/聊天各有全屏切换按钮。
-- **台前调度侧边**：左侧竖排非前台窗口（分屏/浏览器/聊天/文件），3D 倾斜斜着露一截，浏览器类窗口显示静态快照缩略图（不活渲染）；点一下弹簧动画跳前台，原前台缩回侧边；dock 底部贴边可切窗、侧边可收起。
-- **顶部大头像状态机**：idle/listening/working/speaking 四态，输入时切倾听、发送切工作；头像为占位渲染（原生头像素材未接入，接入点已留 `AvatarHeader`）。
-- **聊天双模式**：默认网页版回退（muse.ai，独立隔离容器登录态，与浏览器和主力版不串号）；右上角「原生」开关切原生协议聊天界面（消息列表/输入/流式增量接口），传输层一期未接通时明确提示并可切回网页，不假装已连。
-- **浏览器指令队列执行器**：`BrowserCommand`（open/back/forward/reload/scroll/snapshot）JSON 队列顺序执行；老板手动拖动页面自动清空未执行指令（手动优先）；截图回传接口 `snapshotHandler` 预留。
-- **Rust 协议核心骨架**（`rust-core/`）：自写 Protobuf 编解码、应用帧/服务帧/分片帧构造、端点常量、四种结果类型、FFI 占位入口、裁剪清单 `TRIMMING.md`。参考上游 Apache-2.0 项目公开协议描述，未复制其源码。
+二期评估后选纯 Swift 自写，理由：
 
-## 未实现 / 卡点（实事求是）
+- Codemagic 免费环境装 rustup + cargo 交叉编译 `aarch64-apple-ios`（snow/tokio/reqwest/rustls）
+  再经 FFI 桥异步回调，失败点多、吃免费编译分钟，本机又无 cargo 无法预验证；
+- CryptoKit 原生有 X25519 / AES-GCM / SHA256，URLSession 原生 WebSocket，
+  Cookie 直接从隔离 WKWebView 容器取，单语言好调试；
+- Noise_XX 状态机按规范自写，已用 flynn/noise `vectors.txt` 官方测试向量
+  （Noise_XX_25519_AESGCM_SHA256）在本机以等价参考实现逐字节验证
+  msg0/msg2/msg3 与传输加密一致。注意 AES-GCM 的 Noise nonce 是
+  32 位零 + 64 位**大端**计数器（与 ChaChaPoly 小端不同），已按此实现。
+- `rust-core/` 保留为一期骨架参考，不参与构建。
 
-1. **IPA 未产出**：本机 Linux 无 Xcode/Cargo/Swift 工具链，无法本地编译；Codemagic 配置 `codemagic.yaml` 已备好，但触发云编译需把本目录推到已连接 Codemagic 的 GitHub 仓库（或新建仓库并连接），这一步需主聊/老板确认仓库后执行，未擅自推送、未绑卡、未注册付费。
-2. **原生协议未接通**：HTTPS 引导（auth/check、lease、token、CVM 判定）、Noise 握手、WebSocket、chat stream/history、fs 读写均未写完（依赖 snow/tokio/reqwest 已在 Cargo.toml 注释列明）；需在 mac 构建机启用依赖、编译 aarch64-apple-ios 静态库并链入工程。
-3. **浏览器指令通道未联网**：一期只有本地队列与执行器；小左经协议 /fs/read 轮询指令、/fs/write 回传截图为二期。
-4. **原生头像素材未接入**：占位头像 + 状态环；官方原生头像动画素材与实时同步待二期接入（避免与主力版工程冲突，未复制其资源文件）。
-5. **未真机验证**：拖动/分隔条/侧边动画流畅度、键盘顶起、快照更新均未在 iPhone 实测；Swift/Rust 代码仅做括号配平与 plist 解析等静态检查。
+协议端点与帧布局参考 Apache-2.0 开源项目 ldjx7/multi-agent-account-manager
+的公开协议描述交叉验证，未复制其源码，见 `NOTICE`。
 
-## 验收步骤（IPA 产出后，老板照着点）
+## 已实现（二期，代码已写，未真机验证）
 
-1. 全能签导入 `XiaozuoNativeExp-unsigned.ipa` → 签名安装（占一个自签名额，与主力版并存不覆盖）。
-2. 打开「小左实验版」：顶部大头像、左侧斜排小窗口、中间上浏览器下对话框、底部 dock，四样齐全算过。
-3. 拖中间灰色分隔条上下：浏览器/聊天比例跟着变；点浏览器右上全屏图标：浏览器全屏，再点还原；聊天同理。
-4. 点左侧斜着的「浏览器」小窗：跳到前台；点 dock「分屏」：回分屏；点 dock「侧边」：侧边收起/展开。
-5. 浏览器地址栏输入网址回车、前进后退刷新可用，手指划页面跟手。
-6. 下半区网页版聊天登录**小号**（主号不试）；点右上角「原生」开关：切原生界面，输入发送应看到「传输层一期未接通」提示，关开关切回网页版登录态还在。
-7. 原生界面输入文字时顶部头像状态变「听你说…」，清空变回「待机」。
+- **引导链**：隔离 WKWebView 容器取 muse.ai Cookie（只进内存、只发 muse.ai、不写日志）
+  → `POST /api/auth/check`（401 过期 / 403+WAF 风控分别提示）
+  → `POST /api/hatch/vm/wake` + `POST /api/hatch/lease-vm`（14 轮/50 秒，standard/hatch_vm）
+  → `POST /api/hatch/token` → 必要时 `POST /api/hatch/noise-notary-token`；
+  notary 以 `delegation.` 开头判定 CVM，明确提示并自动回退网页。
+- **传输**：`wss://<gateway>/v1/noise?vm_id=&auth_token=&notary_token=&app_id=hatch-web&request_id=`
+  Noise_XX 三段握手（临时静态密钥对），msg2 payload 含 `confidential` 同样判定 CVM 回退；
+  传输态逐帧 AES-GCM、nonce 递增。
+- **帧**：手写 Protobuf；应用帧 verb/path/headers/body/end，服务帧 stream_id，
+  外层分片 chunk_id/index/total/data（单片 60000 字节），收端分片重组；
+  响应帧 status/body/end、BodyChunk、Reset 均解析。
+- **聊天**：`POST /chat/subscribe`（delta_stream，ack 等 1.2 秒超时视为已订阅，与上游一致）
+  → `POST /chat/stream`（items/node_id/capabilities=["delta_stream"]/session_id）
+  → 逐行 JSON 事件解析 `delta.text_append`（增量/累计都兼容）、
+  `delta.message_done` / `message.assistant` 定稿、`agent.status` 状态；
+  子代理 lane 事件过滤；流式没拿到文本时用 `/chat/history` 兜底找新回复；
+  硬超时 240 秒。
+- **会话**：`GET /api/session/list` 会话列表（横向 chips 点选）、
+  `GET /chat/history?limit=&session_id=` 历史（chat_events 解析，过滤子代理）、
+  `POST /session/start` 新会话。
+- **界面状态**：原生页顶部状态行明示连接中/已连接/等回复/失败原因；
+  连接或发送失败自动切回网页版并在网页上方横幅写明原因，登录态不丢；
+  头像状态机随输入/发送联动。
+- **一期形态保留**：上浏览器下对话框分屏可拖、左侧台前调度斜窗点跳前台、
+  顶部大头像、底部 dock、浏览器指令队列执行器。无额度、无视频。
+- 版本 0.2.0（build 2）；`Info.plist` 保留 `CFBundleExecutable` 与
+  `CFBundleInfoDictionaryVersion`（一期导入不了的坑，勿删）。
+
+## 未实测项（实事求是，不声称已连通）
+
+1. **未真机、未登录任何账号验证**：本机 Linux 无 Swift/Xcode 工具链，
+   Swift 代码未本地编译；首次编译在 Codemagic，编译错误需看构建日志修。
+2. Noise 算法已用官方向量验证等价参考实现，但 Swift 版 CryptoKit 调用
+   （nonce 编码、SealedBox 拆 tag 等）未运行验证。
+3. 引导链各端点返回字段、UA 改 iOS Safari 后是否触发风控、账号是否 CVM，
+   只能老板小号真机验。
+4. 流式事件字段以 delta.text_append/message_done 为主，服务端若改字段名，
+   历史兜底仍可能拿到最终文本，但逐字流式可能不显示。
+5. 浏览器指令通道仍是本地队列，未联网（协议 /fs/read 轮询为后续期）；
+   原生头像素材仍占位；审批（sentinel）未做，不自动审批。
+6. 断线自动重连未做：连接断开后关开原生开关重连。
+
+## 老板真机验收步骤（细到点哪里）
+
+前提：固定出口（别跳 IP）、只用小号、主号不试。
+
+1. 全能签导入新 `XiaozuoNativeExp-unsigned.ipa`（v0.2.0）→ 签名覆盖安装实验版
+   （与主力版并存，不覆盖主力）。
+2. 打开「小左实验版」，下半区对话框保持网页版，先在网页里登录**小号**
+   （登不上就停，先解决登录，别开原生开关）。
+3. 点对话框右上角「原生」开关打开：顶部状态行应依次显示
+   「连接中…」→「已连接（原生协议）」，下方出现会话 chips，消息区加载历史。
+   - 若自动跳回网页版且上方橙色横幅写原因：截图发我，照原因分流
+     （未登录/过期→网页重登；CVM→这个号协议不可用；403 风控→查出口；超时→重试一次）。
+4. 点任意会话 chip：历史应切换到该会话；点「新会话」：消息区清空。
+5. 输入框打一句话点「发送」：顶部头像变「干活中…」，回复应逐字/逐段流式出现，
+   完成后状态回「已连接（原生协议）」。
+6. 切回网页版（关原生开关）打开同一会话：刚才那轮问答应在网页版可见（同步验证）。
+7. 再开原生开关重连一次：应能再次连上（重连验证）；飞行模式下开原生开关：
+   应失败回退网页并写明原因，关飞行模式后网页登录态还在。
+
+五项（连上非 CVM / 会话列表 / 历史 / 流式回复且网页可见 / 失败回退不丢登录）
+全过算二期验收通过；任一不过截图+状态行原文发我，不拿主号试错。
+
+## 构建
+
+Codemagic 工作流 `ios-unsigned-exp`（mac_mini_m2，未签名 IPA），仓库
+`wangngwang192-2026/xiaozuo-native-exp` 已授权。推送 main 后在 Codemagic
+应用页点 Start new build 选该工作流，或由父代理浏览器任务触发。
+产物 `XiaozuoNativeExp-unsigned.ipa`。
 
 ## 风险
 
-- 账号：协议直连为逆向私有协议，灰色地带；小号先行、固定出口、主号不试、不开自动审批；CVM 账号协议不可用只能网页版。
+- 账号：协议直连为逆向私有协议，灰色地带；小号先行、固定出口、主号不试、
+  不开自动审批；CVM 账号协议不可用只能网页版。
 - 协议变动：官方改版可能断连，网页回退永远保留。
-- Cookie 即账号：只用自己编译的包，登录态只存本机隔离容器。
-- 成本：0 元，未绑卡未付费；占一个自签名额。
+- Cookie 即账号：只用自己编译的包，登录态只存本机隔离容器，Cookie 不进日志/仓库。
+- 成本：0 元，未绑卡未付费；占一个自签名额，编译吃 Codemagic 免费分钟。
 
 ## 文件清单
 
-- `XiaozuoNativeExp/XiaozuoNativeExpApp.swift` 主体（分屏/台前调度/头像状态机/指令队列/聊天双模式）
-- `XiaozuoNativeExp/Info.plist`、`Assets.xcassets/` 图标占位
-- `project.yml` XcodeGen 工程（bundle id 与主力版隔离）
+- `XiaozuoNativeExp/XiaozuoNativeExpApp.swift` 主体（分屏/台前调度/头像/指令队列/聊天双模式）
+- `XiaozuoNativeExp/NoiseXX.swift` Noise_XX 发起方状态机（CryptoKit）
+- `XiaozuoNativeExp/MuseProtocol.swift` 引导链 + WS + Protobuf 帧 + 会话/历史/流式
+- `XiaozuoNativeExp/Info.plist`、`Assets.xcassets/`
+- `project.yml` XcodeGen 工程（v0.2.0，bundle id 与主力版隔离）
 - `codemagic.yaml` 未签名 IPA 云编译配置
-- `rust-core/` 协议核心骨架 + `TRIMMING.md` 裁剪清单
+- `NOTICE` 协议参考与许可说明；`rust-core/` 一期骨架（不参与构建）

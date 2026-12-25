@@ -1,0 +1,12 @@
+小左实验版（XiaozuoNativeExp）原生协议部分说明
+
+本工程的 Muse 原生协议端点与帧字段布局，依据自有逆向研究报告
+（native-protocol-research/REPORT.md），并参考了开源项目
+ldjx7/multi-agent-account-manager（叠号，Apache License 2.0）的公开协议描述
+进行交叉验证。协议客户端代码（NoiseXX.swift / MuseProtocol.swift）为自写实现，
+未复制上游源码。
+
+Noise_XX_25519_AESGCM_SHA256 状态机依据 Noise Protocol Framework 规范实现，
+并以 flynn/noise 仓库 vectors.txt 的官方测试向量逐字节验证。
+
+Apache License 2.0 全文见 https://www.apache.org/licenses/LICENSE-2.0

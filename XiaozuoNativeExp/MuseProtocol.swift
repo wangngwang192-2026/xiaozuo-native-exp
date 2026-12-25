@@ -1,0 +1,993 @@
+// Muse 原生协议客户端（第二期，纯 Swift 自写）
+// 引导链：隔离 WKWebView 登录 Cookie → auth/check → vm/wake → lease-vm → token
+//         →（noise-notary-token，delegation. 开头 = CVM 回退网页）
+//         → wss Noise_XX → Protobuf 分片/服务帧/应用帧
+//         → /chat/subscribe、/chat/stream、/chat/history、/api/session/list、/session/start
+// 帧字段布局与端点依据逆向研究报告，参考 Apache-2.0 开源项目
+// ldjx7/multi-agent-account-manager 的公开协议描述（见 NOTICE），未复制其源码。
+// Cookie 只存内存、只发 muse.ai，绝不写日志。
+import Foundation
+
+enum MuseProtoError: Error, LocalizedError {
+    case needsAuth(String)
+    case cvm(String)
+    case fallback(String)
+    var errorDescription: String? {
+        switch self {
+        case .needsAuth(let m), .cvm(let m), .fallback(let m): return m
+        }
+    }
+    var isCVM: Bool { if case .cvm = self { return true }; return false }
+}
+
+struct MuseSessionInfo: Identifiable, Hashable {
+    let id: String
+    var title: String
+}
+
+struct MuseHistoryMessage: Identifiable {
+    let id: String
+    let mine: Bool
+    var text: String
+}
+
+// MARK: - Protobuf 最小编解码（varint + length-delimited）
+
+struct PbWriter {
+    private(set) var data = Data()
+    private mutating func varint(_ v: UInt64) {
+        var x = v
+        while x > 0x7f {
+            data.append(UInt8(x & 0x7f) | 0x80)
+            x >>= 7
+        }
+        data.append(UInt8(x))
+    }
+    mutating func uint(_ field: Int, _ v: UInt64) {
+        varint(UInt64(field << 3))
+        varint(v)
+    }
+    mutating func bool(_ field: Int, _ v: Bool) { uint(field, v ? 1 : 0) }
+    mutating func bytes(_ field: Int, _ v: Data) {
+        varint(UInt64((field << 3) | 2))
+        varint(UInt64(v.count))
+        data.append(v)
+    }
+    mutating func string(_ field: Int, _ v: String) { bytes(field, Data(v.utf8)) }
+}
+
+struct PbField {
+    let field: Int
+    let int: UInt64?
+    let bytes: Data?
+}
+
+func pbDecode(_ buf: Data) -> [PbField]? {
+    var out: [PbField] = []
+    var pos = 0
+    let bytes = [UInt8](buf)
+    func readVarint() -> UInt64? {
+        var res: UInt64 = 0
+        var shift: UInt64 = 0
+        while pos < bytes.count {
+            let b = bytes[pos]
+            pos += 1
+            res |= UInt64(b & 0x7f) << shift
+            if b & 0x80 == 0 { return res }
+            shift += 7
+            if shift > 63 { return nil }
+        }
+        return nil
+    }
+    while pos < bytes.count {
+        guard let key = readVarint() else { return nil }
+        let field = Int(key >> 3)
+        let wire = Int(key & 7)
+        if field == 0 { return nil }
+        switch wire {
+        case 0:
+            guard let v = readVarint() else { return nil }
+            out.append(PbField(field: field, int: v, bytes: nil))
+        case 2:
+            guard let len = readVarint(), pos + Int(len) <= bytes.count else { return nil }
+            out.append(PbField(field: field, int: nil,
+                               bytes: Data(bytes[pos..<(pos + Int(len))])))
+            pos += Int(len)
+        case 1:
+            pos = min(pos + 8, bytes.count)
+        case 5:
+            pos = min(pos + 4, bytes.count)
+        default:
+            return nil
+        }
+    }
+    return out
+}
+
+func pbGet(_ fields: [PbField], _ n: Int) -> PbField? { fields.first { $0.field == n } }
+
+// MARK: - 客户端
+
+final class MuseProtocolClient {
+    private static let origin = "https://muse.ai"
+    private static let defaultGateway = "wss://hatch.metaaivm.com/v1/noise"
+    private static let maxChunk = 60_000
+
+    private let cookieHeader: String
+    private var ws: URLSessionWebSocketTask? = nil
+    private var transport: NoiseTransport? = nil
+    private let queue = DispatchQueue(label: "xiaozuo.muse.proto")
+    private var nextStreamId: UInt64 = 2
+    private var assemblies: [UInt64: [Int: Data]] = [:]
+    private var lineBuffers: [UInt64: Data] = [:]
+    private var unaryHandlers: [UInt64: (Int, Data, Bool, String?) -> Void] = [:]
+    private var subscribeAck: ((String?) -> Void)? = nil
+    private var chatEventHandler: (([String: Any]) -> Void)? = nil
+    private(set) var connected = false
+
+    init(cookieHeader: String) { self.cookieHeader = cookieHeader }
+
+    // MARK: HTTPS 引导
+
+    private func postJSON(_ path: String, _ body: [String: Any],
+                          timeout: TimeInterval) async throws -> (Int, Data) {
+        var req = URLRequest(url: URL(string: Self.origin + path)!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.setValue(Self.origin, forHTTPHeaderField: "Origin")
+        req.setValue(Self.origin + "/", forHTTPHeaderField: "Referer")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // 与 iOS 设备信号一致的 UA（上游伪装 macOS Chrome，在 iOS 上是指纹不一致点，故不用）
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+                     forHTTPHeaderField: "User-Agent")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, resp) = try await session.data(for: req)
+        return ((resp as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    private static func looksLikeWAF(_ data: Data) -> Bool {
+        let s = String(decoding: data.prefix(4096), as: UTF8.self).lowercased()
+        return s.trimmingCharacters(in: .whitespaces).hasPrefix("<")
+            || s.contains("<!doctype html") || s.contains("just a moment")
+            || s.contains("cloudflare") || s.contains("attention required")
+            || s.contains("captcha") || s.contains("access denied")
+    }
+
+    func authCheck() async throws {
+        if cookieHeader.trimmingCharacters(in: .whitespaces).isEmpty {
+            throw MuseProtoError.needsAuth("还没登录：先在网页版对话框登录小号，再开原生开关")
+        }
+        let (status, data) = try await postJSON("/api/auth/check", [:], timeout: 15)
+        if status == 401 { throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录") }
+        if status == 403 {
+            if Self.looksLikeWAF(data) {
+                throw MuseProtoError.fallback("鉴权被风控拦截（403），已回退网页版；检查代理出口是否固定")
+            }
+            throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录")
+        }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (obj["ok"] as? Bool) == true {
+            return
+        }
+        throw MuseProtoError.needsAuth("会话未登录：先在网页版对话框登录小号")
+    }
+
+    private struct Creds {
+        let vmId: String
+        let gatewayUrl: String
+        let authToken: String
+        let notaryToken: String?
+    }
+
+    private func fetchCreds() async throws -> Creds {
+        var leased: (vmId: String, vmName: String, gateway: String)? = nil
+        var fatalStatus: String? = nil
+        var lastErr: String? = nil
+        let deadline = Date().addingTimeInterval(50)
+        var netErrs = 0
+
+        outer: for round in 0..<14 {
+            let remain = deadline.timeIntervalSinceNow
+            if remain < 2 { break }
+            if round % 3 == 0 {
+                _ = try? await postJSON("/api/hatch/vm/wake", ["retry_count": round],
+                                        timeout: min(remain, 4))
+            }
+            for vmType in ["standard", "hatch_vm"] {
+                let stepRemain = deadline.timeIntervalSinceNow
+                if stepRemain < 2 { break outer }
+                do {
+                    let (status, data) = try await postJSON(
+                        "/api/hatch/lease-vm", ["vmType": vmType],
+                        timeout: min(stepRemain, 15))
+                    netErrs = 0
+                    if status == 401 || status == 403 {
+                        throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录")
+                    }
+                    guard (200..<300).contains(status),
+                          let v = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    else { continue }
+                    let st = v["status"] as? String ?? ""
+                    let gw = v["gatewayUrl"] as? String ?? ""
+                    let vmName = v["vmName"] as? String ?? ""
+                    let vmIdRaw = v["vmId"] as? String ?? ""
+                    let vmId = vmIdRaw.isEmpty ? vmName : vmIdRaw
+                    if st == "assigned" && !gw.isEmpty && !vmId.isEmpty {
+                        leased = (vmId, vmName.isEmpty ? vmId : vmName, gw)
+                        break outer
+                    }
+                    if ["error", "failed", "disconnected", "suspended",
+                        "banned", "denied", "disabled"].contains(st.lowercased()) {
+                        fatalStatus = st
+                        break outer
+                    }
+                } catch let e as MuseProtoError {
+                    throw e
+                } catch {
+                    netErrs += 1
+                    lastErr = error.localizedDescription
+                    if netErrs >= 3 { break outer }
+                }
+            }
+            if round < 13 {
+                let rem = deadline.timeIntervalSinceNow
+                if rem <= 0.2 { break }
+                try? await Task.sleep(nanoseconds: UInt64(min(rem, 1.8) * 1_000_000_000))
+            }
+        }
+
+        guard let lease = leased else {
+            if let fatalStatus {
+                throw MuseProtoError.fallback("VM 状态异常（\(fatalStatus)），已回退网页版")
+            }
+            throw MuseProtoError.fallback(lastErr.map { "租 VM 失败：\($0)，已回退网页版" }
+                                          ?? "VM 暂未分配，已回退网页版，稍后再试")
+        }
+
+        let (tokStatus, tokData) = try await postJSON(
+            "/api/hatch/token",
+            ["vmAddress": lease.gateway, "vmName": lease.vmName], timeout: 30)
+        if tokStatus == 401 { throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录") }
+        if tokStatus == 403 {
+            if Self.looksLikeWAF(tokData) {
+                throw MuseProtoError.fallback("获取 token 触发风控（403），已回退网页版")
+            }
+            throw MuseProtoError.needsAuth("登录已过期，回网页版重新登录")
+        }
+        guard (200..<300).contains(tokStatus),
+              let tok = try? JSONSerialization.jsonObject(with: tokData) as? [String: Any],
+              let authToken = tok["token"] as? String, !authToken.isEmpty
+        else {
+            throw MuseProtoError.fallback("获取 gateway token 失败（HTTP \(tokStatus)），已回退网页版")
+        }
+
+        var notary = tok["notary_token"] as? String
+        if notary == nil {
+            if let (_, nd) = try? await postJSON("/api/hatch/noise-notary-token",
+                                                  ["vmName": lease.vmName], timeout: 15),
+               let nv = try? JSONSerialization.jsonObject(with: nd) as? [String: Any] {
+                notary = (nv["notaryToken"] as? String) ?? (nv["notary_token"] as? String)
+            }
+        }
+        if let notary, notary.hasPrefix("delegation.") {
+            throw MuseProtoError.cvm("这个账号是机密 VM（CVM），原生协议不可用，已回退网页版")
+        }
+        return Creds(vmId: lease.vmId, gatewayUrl: lease.gateway,
+                     authToken: authToken, notaryToken: notary)
+    }
+
+    private static func resolveWsURL(_ gateway: String) -> URL {
+        let t = gateway.trimmingCharacters(in: .whitespaces)
+        var normalized = ""
+        if t.hasPrefix("wss://") || t.hasPrefix("ws://") {
+            normalized = t
+        } else if t.hasPrefix("https://") {
+            normalized = "wss://" + String(t.dropFirst(8))
+        } else if t.hasPrefix("http://") {
+            normalized = "ws://" + String(t.dropFirst(7))
+        } else if t.contains(".") {
+            normalized = "wss://" + t
+        }
+        if var comps = URLComponents(string: normalized),
+           let host = comps.host?.lowercased(),
+           host == "hatch.metaaivm.com" || host.hasSuffix(".metaaivm.com")
+            || host.hasSuffix(".muse.ai") || host.hasSuffix(".meta.ai") {
+            let path = comps.path.hasSuffix("/") ? String(comps.path.dropLast()) : comps.path
+            if path.isEmpty || !path.hasSuffix("/v1/noise") { comps.path = "/v1/noise" }
+            comps.query = nil
+            if let u = comps.url { return u }
+        }
+        return URL(string: defaultGateway)!
+    }
+
+    // MARK: 连接 + Noise 握手
+
+    func connect() async throws {
+        try await authCheck()
+        let creds = try await fetchCreds()
+        var comps = URLComponents(url: Self.resolveWsURL(creds.gatewayUrl),
+                                  resolvingAgainstBaseURL: false)!
+        var items = [
+            URLQueryItem(name: "vm_id", value: creds.vmId),
+            URLQueryItem(name: "auth_token", value: creds.authToken),
+        ]
+        if let nt = creds.notaryToken {
+            items.append(URLQueryItem(name: "notary_token", value: nt))
+        }
+        items.append(URLQueryItem(name: "app_id", value: "hatch-web"))
+        items.append(URLQueryItem(name: "request_id", value: UUID().uuidString.lowercased()))
+        comps.queryItems = items
+
+        let task = URLSession.shared.webSocketTask(with: comps.url!)
+        ws = task
+        task.resume()
+
+        let initiator = NoiseXXInitiator()
+        do {
+            try await task.send(.data(try initiator.writeMessage1()))
+            let msg2 = try await receiveData(task, timeout: 15)
+            let payload = try initiator.readMessage2(msg2)
+            if payload.range(of: Data("confidential".utf8)) != nil {
+                throw MuseProtoError.cvm("这个账号是机密 VM（CVM），原生协议不可用，已回退网页版")
+            }
+            let (msg3, trans) = try initiator.writeMessage3()
+            try await task.send(.data(msg3))
+            transport = trans
+        } catch let e as MuseProtoError {
+            task.cancel(with: .goingAway, reason: nil)
+            throw e
+        } catch {
+            task.cancel(with: .goingAway, reason: nil)
+            throw MuseProtoError.fallback("Noise 连接失败：\(error.localizedDescription)，已回退网页版")
+        }
+        connected = true
+        receiveLoop(task)
+    }
+
+    func disconnect() {
+        connected = false
+        ws?.cancel(with: .goingAway, reason: nil)
+        ws = nil
+        transport = nil
+        queue.sync {
+            unaryHandlers.removeAll()
+            subscribeAck = nil
+            chatEventHandler = nil
+            assemblies.removeAll()
+            lineBuffers.removeAll()
+        }
+    }
+
+    private func receiveData(_ task: URLSessionWebSocketTask,
+                             timeout: TimeInterval) async throws -> Data {
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            group.addTask {
+                while true {
+                    let msg = try await task.receive()
+                    switch msg {
+                    case .data(let d): return d
+                    case .string(let s): return Data(s.utf8)
+                    @unknown default: continue
+                    }
+                }
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                throw MuseProtoError.fallback("Noise 握手超时")
+            }
+            guard let first = try await group.next() else {
+                throw MuseProtoError.fallback("Noise 握手无响应")
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    // MARK: 帧收发
+
+    private func sendRequest(streamId: UInt64, verb: String, path: String,
+                             body: Data) throws {
+        guard let ws, var trans = transport else {
+            throw MuseProtoError.fallback("原生连接未建立")
+        }
+        var app = PbWriter()
+        app.string(1, verb)
+        app.string(2, path)
+        var h1 = PbWriter(); h1.string(1, "Accept-Encoding"); h1.string(2, "identity")
+        app.bytes(3, h1.data)
+        if verb != "GET" || !body.isEmpty {
+            var h2 = PbWriter(); h2.string(1, "content-type"); h2.string(2, "application/json")
+            app.bytes(3, h2.data)
+        }
+        if !body.isEmpty { app.bytes(4, body) }
+        app.bool(5, true)
+
+        var serviceFrame = PbWriter()
+        serviceFrame.uint(1, streamId)
+        serviceFrame.bytes(2, app.data)
+        var serviceReq = PbWriter() // service=0(daemon) 为默认值省略，与上游一致
+        serviceReq.bytes(2, serviceFrame.data)
+        let payload = serviceReq.data
+
+        let total = max(1, (payload.count + Self.maxChunk - 1) / Self.maxChunk)
+        let chunkId = UInt64.random(in: 1...UInt64.max)
+        for i in 0..<total {
+            let start = i * Self.maxChunk
+            let end = min(start + Self.maxChunk, payload.count)
+            var plain = PbWriter()
+            plain.uint(1, chunkId)
+            plain.uint(2, UInt64(i))
+            plain.uint(3, UInt64(total))
+            plain.bytes(4, payload.subdata(in: start..<end))
+            let cipher = try trans.encrypt(plain.data)
+            ws.send(.data(cipher)) { _ in }
+        }
+        transport = trans
+    }
+
+    private func receiveLoop(_ task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure:
+                self.connected = false
+                self.failAllPending("原生连接已断开")
+            case .success(let msg):
+                if case .data(let d) = msg { self.handleFrame(d) }
+                if self.connected { self.receiveLoop(task) }
+            }
+        }
+    }
+
+    private func failAllPending(_ reason: String) {
+        queue.async {
+            let handlers = self.unaryHandlers
+            self.unaryHandlers.removeAll()
+            handlers.values.forEach { $0(0, Data(), true, reason) }
+            self.subscribeAck?(reason)
+            self.subscribeAck = nil
+        }
+    }
+
+    private func handleFrame(_ raw: Data) {
+        queue.async {
+            guard var trans = self.transport,
+                  let plain = try? trans.decrypt(raw) else { return }
+            self.transport = trans
+            guard let nf = pbDecode(plain) else { return }
+            let chunkId = pbGet(nf, 1)?.int ?? 0
+            let idx = Int(pbGet(nf, 2)?.int ?? 0)
+            let total = Int(pbGet(nf, 3)?.int ?? 1)
+            let part = pbGet(nf, 4)?.bytes ?? Data()
+            let whole: Data
+            if total <= 1 {
+                whole = part
+            } else {
+                var entry = self.assemblies[chunkId] ?? [:]
+                entry[idx] = part
+                self.assemblies[chunkId] = entry
+                if entry.count < total { return }
+                var joined = Data()
+                for i in 0..<total { if let p = entry[i] { joined.append(p) } }
+                self.assemblies.removeValue(forKey: chunkId)
+                whole = joined
+            }
+            guard let sr = pbDecode(whole),
+                  let sfBytes = pbGet(sr, 1)?.bytes,
+                  let sf = pbDecode(sfBytes) else { return }
+            let streamId = pbGet(sf, 1)?.int ?? 0
+            if let rBytes = pbGet(sf, 3)?.bytes, let rf = pbDecode(rBytes) {
+                let status = Int(pbGet(rf, 1)?.int ?? 200)
+                let body = pbGet(rf, 3)?.bytes ?? Data()
+                let end = (pbGet(rf, 4)?.int ?? 0) != 0
+                self.dispatch(streamId: streamId, status: status, body: body,
+                              end: end, error: nil)
+            } else if let bcBytes = pbGet(sf, 4)?.bytes, let bf = pbDecode(bcBytes) {
+                let data = pbGet(bf, 1)?.bytes ?? Data()
+                let end = (pbGet(bf, 2)?.int ?? 0) != 0
+                self.dispatch(streamId: streamId, status: 200, body: data,
+                              end: end, error: nil)
+            } else if let rstBytes = pbGet(sf, 5)?.bytes, let rst = pbDecode(rstBytes) {
+                let code = pbGet(rst, 1)?.int ?? 0
+                let reason = String(decoding: pbGet(rst, 2)?.bytes ?? Data(), as: UTF8.self)
+                self.dispatch(streamId: streamId, status: 0, body: Data(), end: true,
+                              error: "连接重置（\(code)）：\(reason)")
+            }
+        }
+    }
+
+    /// 必须在 queue 上调用。
+    private func dispatch(streamId: UInt64, status: Int, body: Data,
+                          end: Bool, error: String?) {
+        if streamId == 1, let ack = subscribeAck {
+            subscribeAck = nil
+            if let error {
+                ack(error)
+            } else if !(200..<300).contains(status) {
+                ack("订阅失败（HTTP \(status)）")
+            } else {
+                ack(nil)
+            }
+            if !body.isEmpty { pushLines(streamId: streamId, bytes: body, end: end) }
+            return
+        }
+        if let handler = unaryHandlers[streamId] {
+            handler(status, body, end, error)
+            if end { unaryHandlers.removeValue(forKey: streamId) }
+            return
+        }
+        if let error {
+            chatEventHandler?(["event": "_stream_error", "reason": error])
+            return
+        }
+        if !(200..<300).contains(status) && status != 0 {
+            chatEventHandler?(["event": "_stream_error",
+                               "reason": "请求失败（HTTP \(status)）"])
+            return
+        }
+        pushLines(streamId: streamId, bytes: body, end: end)
+    }
+
+    /// 必须在 queue 上调用。订阅/流式事件是逐行 JSON（可能带 data: 前缀）。
+    private func pushLines(streamId: UInt64, bytes: Data, end: Bool) {
+        var buf = lineBuffers[streamId] ?? Data()
+        buf.append(bytes)
+        while let nl = buf.firstIndex(of: 0x0A) {
+            let line = buf.subdata(in: buf.startIndex..<nl)
+            buf = buf.subdata(in: buf.index(after: nl)..<buf.endIndex)
+            emitLine(line)
+        }
+        // 无换行但已是完整 JSON 对象时也发出（与上游一致）
+        if let s = String(data: buf, encoding: .utf8) {
+            let t = s.trimmingCharacters(in: .whitespaces)
+            let cleaned = t.hasPrefix("data:") ? String(t.dropFirst(5)).trimmingCharacters(in: .whitespaces) : t
+            if cleaned.hasSuffix("}"),
+               (try? JSONSerialization.jsonObject(with: Data(cleaned.utf8))) != nil {
+                emitLine(Data(cleaned.utf8))
+                buf = Data()
+            }
+        }
+        if end {
+            if !buf.isEmpty { emitLine(buf) }
+            lineBuffers.removeValue(forKey: streamId)
+        } else {
+            lineBuffers[streamId] = buf
+        }
+    }
+
+    private func emitLine(_ line: Data) {
+        var s = String(decoding: line, as: UTF8.self)
+            .trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("data:") {
+            s = String(s.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        }
+        guard !s.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any]
+        else { return }
+        chatEventHandler?(obj)
+    }
+
+    // MARK: unary 请求
+
+    private final class ResumeOnce {
+        private var done = false
+        private let lock = NSLock()
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
+    func unary(verb: String, path: String, body: Data = Data(),
+               timeout: TimeInterval = 15) async throws -> (Int, Data) {
+        let streamId: UInt64 = queue.sync {
+            let id = nextStreamId
+            nextStreamId += 1
+            return id
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            let once = ResumeOnce()
+            var status = 200
+            var collected = Data()
+            let timer = DispatchWorkItem { [weak self] in
+                guard once.claim() else { return }
+                self?.queue.async { self?.unaryHandlers.removeValue(forKey: streamId) }
+                cont.resume(throwing: MuseProtoError.fallback("原生请求超时：\(path)"))
+            }
+            queue.async {
+                self.unaryHandlers[streamId] = { st, chunk, end, error in
+                    if let error {
+                        timer.cancel()
+                        if once.claim() {
+                            cont.resume(throwing: MuseProtoError.fallback(error))
+                        }
+                        return
+                    }
+                    if st != 0 { status = st }
+                    collected.append(chunk)
+                    if end {
+                        timer.cancel()
+                        if once.claim() { cont.resume(returning: (status, collected)) }
+                    }
+                }
+                do {
+                    try self.sendRequest(streamId: streamId, verb: verb, path: path, body: body)
+                } catch {
+                    timer.cancel()
+                    self.unaryHandlers.removeValue(forKey: streamId)
+                    if once.claim() { cont.resume(throwing: error) }
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+        }
+    }
+
+    private func unaryJSON(verb: String, path: String, body: Data = Data(),
+                           timeout: TimeInterval = 15) async throws -> (Int, Any) {
+        let (status, data) = try await unary(verb: verb, path: path, body: body, timeout: timeout)
+        if data.isEmpty { return (status, NSNull()) }
+        let obj = (try? JSONSerialization.jsonObject(with: data))
+            ?? String(decoding: data, as: UTF8.self)
+        return (status, obj)
+    }
+
+    private static func unwrapResult(_ val: Any) throws -> Any {
+        if let d = val as? [String: Any] {
+            if (d["ok"] as? Bool) == false {
+                throw MuseProtoError.fallback(Self.errorDetail(d))
+            }
+            return d["result"] ?? val
+        }
+        return val
+    }
+
+    private static func errorDetail(_ d: [String: Any]) -> String {
+        for key in ["error", "message", "detail", "reason"] {
+            if let s = d[key] as? String, !s.isEmpty { return s }
+            if let sub = d[key] as? [String: Any] {
+                let inner = errorDetail(sub)
+                if !inner.isEmpty && inner != "服务端返回错误" { return inner }
+            }
+        }
+        return "服务端返回错误"
+    }
+
+    // MARK: 会话 / 历史
+
+    func sessionList() async throws -> [MuseSessionInfo] {
+        let (status, val) = try await unaryJSON(verb: "GET", path: "/api/session/list",
+                                                timeout: 12)
+        guard (200..<300).contains(status) else {
+            throw MuseProtoError.fallback("拉会话列表失败（HTTP \(status)）")
+        }
+        let root = try Self.unwrapResult(val)
+        var rows: [[String: Any]] = []
+        if let d = root as? [String: Any] {
+            if let s = d["sessions"] as? [[String: Any]] { rows = s }
+            else if let inner = d["data"] as? [String: Any],
+                    let s = inner["sessions"] as? [[String: Any]] { rows = s }
+        } else if let arr = root as? [[String: Any]] {
+            rows = arr
+        }
+        return rows.compactMap { row in
+            if (row["archived"] as? Bool) == true || (row["deleted"] as? Bool) == true {
+                return nil
+            }
+            guard let id = (row["session_id"] as? String) ?? (row["id"] as? String),
+                  !id.isEmpty else { return nil }
+            let title = (row["title"] as? String)?.trimmingCharacters(in: .whitespaces)
+            return MuseSessionInfo(id: id,
+                                   title: (title?.isEmpty == false) ? title! : "未命名会话")
+        }
+    }
+
+    func startSession() async throws -> String {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "method": "/api/session/start",
+            "params": ["origin": "fresh", "lifecycle": "persistent"],
+        ])
+        let (status, val) = try await unaryJSON(verb: "POST", path: "/session/start",
+                                                body: body, timeout: 15)
+        guard (200..<300).contains(status) else {
+            throw MuseProtoError.fallback("新建会话失败（HTTP \(status)）")
+        }
+        _ = try Self.unwrapResult(val)
+        if let id = Self.extractSessionId(val) { return id }
+        throw MuseProtoError.fallback("新建会话未返回 session_id")
+    }
+
+    private static func extractSessionId(_ val: Any) -> String? {
+        var candidates: [[String: Any]] = []
+        if let d = val as? [String: Any] {
+            candidates.append(d)
+            if let r = d["result"] as? [String: Any] {
+                candidates.append(r)
+                if let s = r["session"] as? [String: Any] { candidates.append(s) }
+                if let s = r["data"] as? [String: Any] { candidates.append(s) }
+            }
+            if let s = d["session"] as? [String: Any] { candidates.append(s) }
+            if let s = d["data"] as? [String: Any] { candidates.append(s) }
+        }
+        for obj in candidates {
+            if let id = (obj["session_id"] as? String) ?? (obj["id"] as? String),
+               !id.trimmingCharacters(in: .whitespaces).isEmpty {
+                return id
+            }
+        }
+        return nil
+    }
+
+    static func extractText(_ val: Any?) -> String? {
+        if let s = val as? String {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+        if let arr = val as? [Any] {
+            var parts: [String] = []
+            for item in arr {
+                if let obj = item as? [String: Any] {
+                    let type = (obj["type"] as? String ?? "").lowercased()
+                    if ["thinking", "reasoning", "tool_call", "tool_use"].contains(type) {
+                        continue
+                    }
+                    if let t = obj["text"] as? String,
+                       !t.trimmingCharacters(in: .whitespaces).isEmpty {
+                        parts.append(t.trimmingCharacters(in: .whitespaces))
+                    }
+                } else if let s = item as? String,
+                          !s.trimmingCharacters(in: .whitespaces).isEmpty {
+                    parts.append(s.trimmingCharacters(in: .whitespaces))
+                }
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n")
+        }
+        return nil
+    }
+
+    private static func entryText(_ entry: [String: Any]) -> String? {
+        let payload = entry["payload"] as? [String: Any]
+        return extractText(entry["display_text"])
+            ?? extractText(payload?["display_text"])
+            ?? extractText(entry["content"])
+            ?? extractText(payload?["content"])
+            ?? extractText(entry["text"])
+            ?? extractText(payload?["text"])
+    }
+
+    private static func entryRole(_ entry: [String: Any]) -> String {
+        let event = (entry["event"] as? String) ?? (entry["event_name"] as? String) ?? ""
+        let role = ((entry["role"] as? String)
+                    ?? (event.isEmpty ? nil : event)
+                    ?? (entry["type"] as? String) ?? "").lowercased()
+        if event.lowercased() == "message.user" || role.hasSuffix(".user") { return "user" }
+        if role.hasSuffix(".assistant") { return "assistant" }
+        return role
+    }
+
+    func history(sessionId: String?, limit: Int = 30) async throws -> [MuseHistoryMessage] {
+        var path = "/chat/history?limit=\(max(1, limit))"
+        if let sid = sessionId, !sid.isEmpty {
+            let enc = sid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sid
+            path += "&session_id=\(enc)"
+        }
+        let (status, val) = try await unaryJSON(verb: "GET", path: path, timeout: 12)
+        guard (200..<300).contains(status) else {
+            throw MuseProtoError.fallback("拉历史失败（HTTP \(status)）")
+        }
+        let root = try Self.unwrapResult(val)
+        var entries: [[String: Any]] = []
+        if let d = root as? [String: Any] {
+            if let e = d["chat_events"] as? [[String: Any]] { entries = e }
+            else if let inner = d["data"] as? [String: Any],
+                    let e = inner["chat_events"] as? [[String: Any]] { entries = e }
+            else if let e = d["messages"] as? [[String: Any]] { entries = e }
+            else if let e = d["items"] as? [[String: Any]] { entries = e }
+        } else if let arr = root as? [[String: Any]] {
+            entries = arr
+        }
+        let seqs = entries.compactMap { ($0["seq"] as? NSNumber)?.intValue }
+        if seqs.count >= 2, let first = seqs.first, let last = seqs.last, first > last {
+            entries.sort {
+                (($0["seq"] as? NSNumber)?.intValue ?? Int.max)
+                    < (($1["seq"] as? NSNumber)?.intValue ?? Int.max)
+            }
+        }
+        var out: [MuseHistoryMessage] = []
+        var seen = Set<String>()
+        for entry in entries {
+            let role = Self.entryRole(entry)
+            guard role == "user" || role == "assistant" else { continue }
+            // 子代理事件不进主对话框
+            let payload = entry["payload"] as? [String: Any]
+            let lane = (entry["stream_lane"] as? String) ?? (payload?["stream_lane"] as? String)
+            if lane == "subagent" { continue }
+            guard let text = Self.entryText(entry) else { continue }
+            let mid = (entry["message_id"] as? String) ?? (entry["id"] as? String)
+                ?? UUID().uuidString
+            if seen.contains(mid) { continue }
+            seen.insert(mid)
+            out.append(MuseHistoryMessage(id: mid, mine: role == "user", text: text))
+        }
+        return out
+    }
+
+    // MARK: 订阅 + 发消息流式
+
+    private func subscribe(sessionId: String?) async throws {
+        var obj: [String: Any] = ["delta_stream": true]
+        if let sid = sessionId, !sid.isEmpty { obj["session_id"] = sid }
+        let body = try JSONSerialization.data(withJSONObject: obj)
+        // 与上游一致：订阅 ack 等 1.2 秒，超时视为已订阅（事件照常从 stream 1 来）
+        let err: String? = await withCheckedContinuation { cont in
+            let once = ResumeOnce()
+            queue.async {
+                self.subscribeAck = { e in
+                    if once.claim() { cont.resume(returning: e) }
+                }
+                do {
+                    try self.sendRequest(streamId: 1, verb: "POST",
+                                         path: "/chat/subscribe", body: body)
+                } catch {
+                    self.subscribeAck = nil
+                    if once.claim() { cont.resume(returning: error.localizedDescription) }
+                }
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.queue.async { self?.subscribeAck = nil }
+                if once.claim() { cont.resume(returning: nil) }
+            }
+        }
+        if let err { throw MuseProtoError.fallback("订阅失败：\(err)") }
+    }
+
+    /// 发一句话，流式回调累计文本；返回最终文本。失败抛错，调用方回退网页。
+    func sendChat(text: String, sessionId: String?,
+                  onDelta: @escaping (String) -> Void,
+                  onStatus: @escaping (String) -> Void) async throws -> String {
+        // 基线：发送前已有助手文本集合，超时兜底时靠历史找新回复
+        let baselineTexts = Set(((try? await history(sessionId: sessionId, limit: 30)) ?? [])
+            .filter { !$0.mine }.map { $0.text })
+
+        try await subscribe(sessionId: sessionId)
+
+        let nodeId = UUID().uuidString.lowercased()
+        var chatObj: [String: Any] = [
+            "items": [["type": "text", "text": text]],
+            "node_id": nodeId,
+            "capabilities": ["delta_stream"],
+        ]
+        if let sid = sessionId, !sid.isEmpty { chatObj["session_id"] = sid }
+        let chatBody = try JSONSerialization.data(withJSONObject: chatObj)
+        let streamId: UInt64 = queue.sync {
+            let id = nextStreamId
+            nextStreamId += 1
+            return id
+        }
+
+        let result: String = try await withCheckedThrowingContinuation { cont in
+            let once = ResumeOnce()
+            var reply = ""
+            var bubble = ""
+            var sawDone = false
+            var settleTimer: DispatchWorkItem? = nil
+
+            func finish(_ value: Result<String, Error>) {
+                settleTimer?.cancel()
+                queue.async { self.chatEventHandler = nil }
+                if once.claim() {
+                    switch value {
+                    case .success(let s): cont.resume(returning: s)
+                    case .failure(let e): cont.resume(throwing: e)
+                    }
+                }
+            }
+            func scheduleSettle() {
+                settleTimer?.cancel()
+                let item = DispatchWorkItem {
+                    if sawDone || !reply.isEmpty {
+                        finish(.success(reply))
+                    }
+                }
+                settleTimer = item
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2.0, execute: item)
+            }
+
+            queue.async {
+                self.chatEventHandler = { ev in
+                    let name = ((ev["event"] as? String)
+                                ?? (ev["event_name"] as? String) ?? "").lowercased()
+                    let payload = ev["payload"] as? [String: Any]
+                    let lane = (ev["stream_lane"] as? String)
+                        ?? (payload?["stream_lane"] as? String)
+                    if lane == "subagent" { return }
+                    if let sid = sessionId, !sid.isEmpty,
+                       let evSid = (ev["session_id"] as? String)
+                        ?? (payload?["session_id"] as? String),
+                       evSid != sid { return }
+
+                    switch name {
+                    case "_stream_error":
+                        let reason = ev["reason"] as? String ?? "流式连接出错"
+                        if reply.isEmpty {
+                            finish(.failure(MuseProtoError.fallback(reason)))
+                        } else {
+                            finish(.success(reply))
+                        }
+                    case "delta.message_start":
+                        bubble = ""
+                        settleTimer?.cancel()
+                    case "delta.text_append":
+                        guard let t = payload?["text"] as? String, !t.isEmpty else { return }
+                        // 服务端有时发累计文本、有时发增量：能剥前缀就剥
+                        var chunk = t
+                        if bubble.count >= 4 {
+                            if t == bubble { return }
+                            if t.hasPrefix(bubble) { chunk = String(t.dropFirst(bubble.count)) }
+                        }
+                        if chunk.isEmpty { return }
+                        if sawDone && !reply.isEmpty && !reply.hasSuffix("\n") {
+                            reply += "\n\n"
+                            sawDone = false
+                        }
+                        reply += chunk
+                        bubble += chunk
+                        onDelta(reply)
+                        settleTimer?.cancel()
+                    case "delta.message_done", "message.assistant":
+                        let finalText = Self.extractText(ev["display_text"])
+                            ?? Self.extractText(payload?["display_text"])
+                            ?? Self.extractText(payload?["content"])
+                        if let finalText, finalText.count > reply.count {
+                            reply = finalText
+                            onDelta(reply)
+                        }
+                        sawDone = true
+                        scheduleSettle()
+                    case "agent.status":
+                        let code = ((payload?["activity_code"] as? String)
+                                    ?? (payload?["status"] as? String)
+                                    ?? (payload?["state"] as? String) ?? "").lowercased()
+                        if !code.isEmpty { onStatus(code) }
+                        if sawDone { scheduleSettle() }
+                    default:
+                        break
+                    }
+                }
+                do {
+                    try self.sendRequest(streamId: streamId, verb: "POST",
+                                         path: "/chat/stream", body: chatBody)
+                } catch {
+                    finish(.failure(error))
+                }
+            }
+            // 硬超时 240 秒：有文本就交文本，没有就报错走历史兜底
+            DispatchQueue.global().asyncAfter(deadline: .now() + 240) {
+                if reply.isEmpty {
+                    finish(.failure(MuseProtoError.fallback("等回复超时")))
+                } else {
+                    finish(.success(reply))
+                }
+            }
+        }
+
+        if !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return result
+        }
+        // 历史兜底：流式没拿到文本时，从历史里找发送后新增的助手回复
+        if let hist = try? await history(sessionId: sessionId, limit: 30),
+           let fresh = hist.last(where: { !$0.mine && !baselineTexts.contains($0.text) }) {
+            onDelta(fresh.text)
+            return fresh.text
+        }
+        throw MuseProtoError.fallback("没收到回复文本，已回退网页版查看")
+    }
+}
